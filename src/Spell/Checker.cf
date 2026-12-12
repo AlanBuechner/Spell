@@ -19,7 +19,16 @@ namespace Spell
 		return false;
 	}
 
+	// "en", "en_US", "en-gb": the language is the name's first part.
+	static bool IsEnglishName(const Core::String& name) {
+		const char* text = name.CStr();
+		const int64 length = name.View().ByteLength();
+		if (length < 2 || (text[0] != 'e' && text[0] != 'E') || (text[1] != 'n' && text[1] != 'N')) return false;
+		return length == 2 || text[2] == '_' || text[2] == '-';
+	}
+
 	public void Checker::Init() {
+		m_AccentsLoaded = false;
 		m_Words = new WordList();
 		m_User = new WordList();
 		m_Ignored = new WordList();
@@ -48,7 +57,14 @@ namespace Spell
 		}
 		m_Speller.m_Dictionaries.Push(dictionary);
 		m_Names.Push(found->m_Name);
-		return true;
+		return !IsEnglishName(found->m_Name) || LoadEnglishAccents(folder, error);
+	}
+
+	bool Checker::LoadEnglishAccents(Core::StringView folder, Core::String& error) {
+		if (m_AccentsLoaded) return true;
+		m_AccentsLoaded = true;
+		const Core::String path = Core::String((FS::Path(folder) / c_EnglishAccentsFile).View());
+		return !FS::FileExists(path.CStr()) || LoadWordFile(path.View(), error);
 	}
 
 	public bool Checker::LoadDictionaries(Core::StringView folder, const Core::Array<Core::String>& names, Core::String& error) {

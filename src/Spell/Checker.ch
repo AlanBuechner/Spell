@@ -10,6 +10,9 @@ namespace Spell
 {
 	// The file beside the dictionaries that lists the software words, <folder>/software.txt.
 	const char* c_SoftwareWordsFile = "software.txt";
+	// The file beside the dictionaries with the English words written with accents (café, naïve): loaded with the first
+	// English dictionary, when the folder has it.
+	const char* c_EnglishAccentsFile = "english-accents.txt";
 
 	// A misspelled word: the bytes of the text it is at (start up to end) and the word as written there.
 	struct Finding
@@ -24,7 +27,8 @@ namespace Spell
 		[operator("create")] public void Init();
 
 		// The dictionary `name` of `folder` ("en_US"; "en-gb" and "fr_FR" are found as DictionaryNamed says), added to those
-		// loaded; false with `error` saying why. A dictionary loaded already is not read again.
+		// loaded; false with `error` saying why. A dictionary loaded already is not read again. The first English one (en,
+		// en_US, en-gb...) also brings <folder>/english-accents.txt, which a folder may leave out.
 		public bool LoadDictionary(Core::StringView folder, Core::StringView name, Core::String& error);
 		// Each of `names`; the ones that load stay loaded when another does not. False with `error` naming every one that failed.
 		public bool LoadDictionaries(Core::StringView folder, const Core::Array<Core::String>& names, Core::String& error);
@@ -53,10 +57,13 @@ namespace Spell
 		// of its names, Markdown as both.
 		public Core::Array<Finding> Findings(Core::StringView text, TextKind kind) const;
 
+		private bool LoadEnglishAccents(Core::StringView folder, Core::String& error);
+
 		private Speller m_Speller;
 		private WordList* m_Words;     // the shipped and the caller's words
 		private WordList* m_User;
 		private WordList* m_Ignored;   // right, but never suggested: not in m_Speller
 		private Core::Array<Core::String> m_Names;
+		private bool m_AccentsLoaded;
 	}
 }

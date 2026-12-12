@@ -123,6 +123,50 @@ class SpellCheckerTests
 		assert_true(!checker.IsCorrect(Core::StringView("colr")), "and not a mistake");
 	}
 
+	[test("english_words_written_with_their_accents_are_right_in_every_english_dictionary")]
+	public static void EnglishAccents() {
+		const char*[4] dictionaries = { "en_US", "en_GB", "en_CA", "en_AU" };
+		const char*[12] right = {
+			"caf\xC3\xA9", "Caf\xC3\xA9", "caf\xC3\xA9s", "na\xC3\xAF" "ve", "na\xC3\xAF" "vely", "r\xC3\xA9sum\xC3\xA9", "fa\xC3\xA7" "ade",
+			"fianc\xC3\xA9" "e", "Zo\xC3\xAB", "Qu\xC3\xA9" "bec", "cr\xC3\xA8me", "cafe" };
+		for (const char* name : dictionaries) {
+			Spell::Checker checker;
+			Core::String error;
+			assert_true(checker.LoadDictionary(CtShipped().View(), Core::StringView(name), error), error.CStr());
+			for (const char* word : right) assert_true(checker.IsCorrect(Core::StringView(word)), (Core::String(name) + ": " + word).CStr());
+			assert_true(checker.IsCorrect(Core::StringView("naive")), "the plain spelling stays right");
+			assert_se("", CtFound(checker, "A na\xC3\xAF" "ve caf\xC3\xA9 r\xC3\xA9sum\xC3\xA9 and a fa\xC3\xA7" "ade.", Spell::TextKind::Prose).CStr(), name);
+		}
+	}
+
+	[test("a_misspelling_near_an_accented_word_is_wrong_and_suggested")]
+	public static void EnglishAccentsMisspelled() {
+		Spell::Checker checker = CtEnglish();
+		const char*[4] wrong = { "caf\xC3\xA9" "x", "na\xC3\xAF" "vee", "r\xC3\xA9sm\xC3\xA9", "caff\xC3\xA9\xC3\xA9" };
+		for (const char* word : wrong) assert_true(!checker.IsCorrect(Core::StringView(word)), word);
+		const Core::Array<Core::String> suggested = checker.Suggest(Core::StringView("caff\xC3\xA9\xC3\xA9"), 5);
+		const Core::String joined = Core::Join(suggested, ",");
+		assert_true(joined.View().IndexOf(Core::StringView("caf\xC3\xA9"), 0) >= 0 || joined.View().IndexOf(Core::StringView("cafe"), 0) >= 0, joined.CStr());
+	}
+
+	[test("the_accents_file_comes_with_an_english_dictionary_only")]
+	public static void EnglishAccentsFile() {
+		const Core::String folder = CtMakeFolder();
+		CtWrite(folder + "/en_ZZ.aff", c_CtTinyAff);
+		CtWrite(folder + "/en_ZZ.dic", "1\ncolor/S\n");
+		Spell::Checker bare;
+		Core::String error;
+		assert_true(bare.LoadDictionary(folder.View(), Core::StringView("en_ZZ"), error), "an English dictionary in a folder without the file loads");
+		CtWrite(folder + "/english-accents.txt", "# words\nzo\xC3\xAB\n");
+		Spell::Checker other;
+		assert_true(other.LoadDictionary(folder.View(), Core::StringView("aa_US"), error), error.CStr());
+		assert_true(!other.IsCorrect(Core::StringView("zo\xC3\xAB")), "not English: not loaded");
+		Spell::Checker english;
+		assert_true(english.LoadDictionary(folder.View(), Core::StringView("en_ZZ"), error), error.CStr());
+		assert_true(english.IsCorrect(Core::StringView("zo\xC3\xAB")) && english.IsCorrect(Core::StringView("Zo\xC3\xAB")), "English: loaded");
+		FS::RemoveAll(folder.CStr());
+	}
+
 	[test("prose_findings_are_byte_ranges_of_the_text")]
 	public static void Prose() {
 		Spell::Checker checker = CtEnglish();
