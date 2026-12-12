@@ -1,0 +1,81 @@
+// Timings, printed (not asserted: a Debug build or a busy machine is slower). The numbers in docs/spell.md come from
+// `nuke test Dist Spell --filter spell.bench`.
+include "Spell/Checker.ch"
+
+static const int32 c_SpellBenchRuns = 5;
+
+static double Milliseconds(int64 ticks) { return (double)ticks * 1000.0 / (double)Platform::TickFrequency(); }
+
+static const char* c_BenchProse = "The quick brown fox jumps over the lazy dog, then sits by the river to rest a bit. Spelling is checked as you type, "
+	"so a word that is wrong gets its underline before the sentence ends; a teh or a recieve is found, and a name like Paris is not. ";
+
+static Core::String BenchDictionaries() { return Core::String(Spell::DefaultDictionaryFolder().View()); }
+
+[test("spell.bench.load_en_us")]
+static void LoadEnUs() {
+	double best = 1e30;
+	int64 loaded = 0;
+	for (int32 run = 0; run < c_SpellBenchRuns; ++run) {
+		Spell::Checker checker;
+		Core::String error;
+		const int64 start = Platform::Ticks();
+		assert_true(checker.LoadDictionary(BenchDictionaries().View(), Core::StringView("en_US"), error), error.CStr());
+		const double time = Milliseconds(Platform::Ticks() - start);
+		best = time < best ? time : best;
+		loaded = checker.DictionaryCount();
+	}
+	printf("  bench: load en_US (read, parse, index)                    %8.1f ms\n", best);
+	assert_eq((int64)1, loaded, "loaded");
+}
+
+[test("spell.bench.check_words")]
+static void CheckWords() {
+	Spell::Checker checker;
+	Core::String error;
+	assert_true(checker.LoadDictionary(BenchDictionaries().View(), Core::StringView("en_US"), error), error.CStr());
+	const char*[10] words = { "the", "receive", "children's", "unhappiest", "running", "naively", "teh", "recieve", "definately", "paris" };
+	const int64 repeats = 2000;
+	const int64 start = Platform::Ticks();
+	int64 right = 0;
+	for (int64 i = 0; i < repeats; ++i)
+		for (const char* word : words)
+			if (checker.IsCorrect(Core::StringView(word))) right += 1;
+	const double perWord = Milliseconds(Platform::Ticks() - start) * 1000.0 / (double)(repeats * 10);
+	printf("  bench: check a word, right or wrong                       %8.2f us a word\n", perWord);
+	assert_eq(repeats * 6, right, "six of the ten are right");
+}
+
+[test("spell.bench.findings_of_a_page")]
+static void FindingsOfAPage() {
+	Spell::Checker checker;
+	Core::String error;
+	assert_true(checker.LoadDictionary(BenchDictionaries().View(), Core::StringView("en_US"), error), error.CStr());
+	Core::StringBuilder page;
+	for (int32 i = 0; i < 40; ++i) page.Append(Core::StringView(c_BenchProse));
+	double best = 1e30;
+	int64 found = 0;
+	for (int32 run = 0; run < c_SpellBenchRuns; ++run) {
+		const int64 start = Platform::Ticks();
+		found = checker.Findings(page.View(), Spell::TextKind::Prose).Count();
+		const double time = Milliseconds(Platform::Ticks() - start);
+		best = time < best ? time : best;
+	}
+	printf("  bench: findings of %lld bytes of prose (%lld wrong)      %8.2f ms\n", page.ByteLength(), found, best);
+	assert_eq((int64)80, found, "teh and recieve, forty times");
+}
+
+[test("spell.bench.suggest")]
+static void SuggestBench() {
+	Spell::Checker checker;
+	Core::String error;
+	assert_true(checker.LoadDictionary(BenchDictionaries().View(), Core::StringView("en_US"), error), error.CStr());
+	const char*[5] words = { "teh", "recieve", "definately", "accomodate", "restaraunt" };
+	double best = 1e30;
+	for (int32 run = 0; run < c_SpellBenchRuns; ++run) {
+		const int64 start = Platform::Ticks();
+		for (const char* word : words) checker.Suggest(Core::StringView(word), 5);
+		const double time = Milliseconds(Platform::Ticks() - start) / 5.0;
+		best = time < best ? time : best;
+	}
+	printf("  bench: five suggestions for a misspelled word             %8.2f ms a word\n", best);
+}

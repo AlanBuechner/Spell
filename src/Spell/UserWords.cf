@@ -1,0 +1,126 @@
+include "Spell/UserWords.ch"
+
+namespace Spell
+{
+	static const char* c_Utf8Bom = "\xEF\xBB\xBF";
+
+	FS::Path UserWordsPath(const AppKit::FolderEnvironment& environment) {
+		const FS::Path folder = AppKit::AppFolder(environment, AppKit::FolderKind::Config, Core::StringView(c_SharedAppName));
+		return folder.IsEmpty() ? FS::Path() : folder / c_UserWordsFile;
+	}
+
+	// The word a line lists: the line without its comment, trimmed; empty for a blank or comment line.
+	static Core::StringView ListedWord(Core::StringView line) {
+		const int64 comment = line.IndexOf('#', 0);
+		return (comment >= 0 ? line.Substring(0, comment) : line).Trimmed();
+	}
+
+	// Why `word` cannot be a line of the file: empty when it can.
+	static Core::String Refusal(Core::StringView word) {
+		if (word.IsEmpty()) return Core::String("a word needs letters");
+		for (int64 i = 0; i < word.ByteLength(); ++i) {
+			const int32 c = word.ByteAt(i);
+			if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '#') return (Core::String("one word at a time, without spaces, line breaks or '#': ") + word);
+		}
+		return Core::String();
+	}
+
+	void UserWords::Index() {
+		m_Listed.Clear();
+		m_Words.Clear();
+		for (const Core::String& line : m_Lines) {
+			const Core::StringView word = ListedWord(line.View());
+			if (!word.IsEmpty() && m_Words.Add(Core::String(word))) m_Listed.Push(Core::String(word));
+		}
+	}
+
+	// What the file is now, to tell later whether another program wrote it.
+	void UserWords::Stamp() {
+		FS::FileInfo info;
+		m_Present = FS::GetInfo(m_Path.CStr(), info);
+		m_Size = m_Present ? info.size : 0;
+		m_ModifiedNs = m_Present ? info.modifiedNs : 0;
+	}
+
+	bool UserWords::ReadFile(Core::String& error) {
+		m_Lines.Clear();
+		Stamp();
+		if (m_Present) {
+			FS::File file = FS::File(m_Path.CStr(), "rb");
+			if (!file.IsOpen()) {
+				error = Core::String("cannot read ") + m_Path.View();
+				Index();
+				return false;
+			}
+			const Core::String text = file.ReadText();
+			Core::StringView content = text.View();
+			if (content.StartsWith(Core::StringView(c_Utf8Bom))) content = content.Substring(3, content.ByteLength() - 3);
+			Core::Array<Core::StringView> lines = content.Split('\n');
+			if (!lines.IsEmpty() && lines.Back().Trimmed().IsEmpty()) lines.Pop();
+			for (Core::StringView line : lines) m_Lines.Push(Core::String(line.Trimmed()));
+		}
+		Index();
+		return true;
+	}
+
+	bool UserWords::WriteFile(Core::String& error) {
+		Core::StringBuilder text;
+		for (const Core::String& line : m_Lines) {
+			text.Append(line.View());
+			text.AppendByte('\n');
+		}
+		const Core::String folder = Core::String(m_Path.Parent().View());
+		if (!folder.IsEmpty() && !FS::MakeDirectories(folder.CStr())) {
+			error = Core::String("cannot make the folder ") + folder.View();
+			return false;
+		}
+		if (!FS::WriteFileAtomically(m_Path.CStr(), text.CStr(), text.ByteLength())) {
+			error = Core::String("cannot write ") + m_Path.View();
+			return false;
+		}
+		Stamp();
+		return true;
+	}
+
+	public bool UserWords::Open(const FS::Path& path, Core::String& error) {
+		m_Path = path;
+		return ReadFile(error);
+	}
+
+	public bool UserWords::Reload(bool& changed, Core::String& error) {
+		changed = false;
+		FS::FileInfo info;
+		const bool present = FS::GetInfo(m_Path.CStr(), info);
+		if (present == m_Present && (!present || (info.size == m_Size && info.modifiedNs == m_ModifiedNs))) return true;
+		changed = true;
+		return ReadFile(error);
+	}
+
+	public bool UserWords::Add(Core::StringView word, Core::String& error) {
+		const Core::StringView trimmed = word.Trimmed();
+		const Core::String refusal = Refusal(trimmed);
+		if (!refusal.IsEmpty()) {
+			error = refusal;
+			return false;
+		}
+		bool changed = false;
+		if (!Reload(changed, error)) return false;
+		if (Contains(trimmed)) return true;
+		m_Lines.Push(Core::String(trimmed));
+		Index();
+		return WriteFile(error);
+	}
+
+	public bool UserWords::Remove(Core::StringView word, Core::String& error) {
+		const Core::StringView trimmed = word.Trimmed();
+		bool changed = false;
+		if (!Reload(changed, error)) return false;
+		if (!Contains(trimmed)) return true;
+		Core::Array<Core::String> kept;
+		for (const Core::String& line : m_Lines)
+			if (!(ListedWord(line.View()) == trimmed)) kept.Push(line);
+		m_Lines = kept;
+		Index();
+		return WriteFile(error);
+	}
+}

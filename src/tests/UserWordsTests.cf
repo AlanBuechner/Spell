@@ -1,0 +1,142 @@
+// Spell::UserWords (docs/spell.md "User words"): the file every app shares - where it is, a round trip, hand-written lines
+// kept, one app seeing another's words, and what is refused.
+
+include "Spell/UserWords.ch"
+include "Spell/Checker.ch"
+
+static Core::String UwFolder() {
+	Core::StringBuilder root;
+	Core::Format(&root, "{0}/toolsuite-spell-words-{1}", FS::TempDirectory().View(), clock_now_ns());
+	return root.ToString();
+}
+
+static void UwWrite(const FS::Path& path, const char* text) {
+	assert_true(FS::MakeDirectories(path.Parent().CStr()), path.CStr());
+	FS::File file = FS::File(path.CStr(), "wb");
+	assert_true(file.IsOpen(), path.CStr());
+	file.Write(text, Core::StringView(text).ByteLength());
+}
+
+static Core::String UwText(const FS::Path& path) {
+	FS::File file = FS::File(path.CStr(), "rb");
+	assert_true(file.IsOpen(), path.CStr());
+	return file.ReadText();
+}
+
+static Spell::UserWords UwOpened(const FS::Path& path) {
+	Spell::UserWords words;
+	Core::String error;
+	assert_true(words.Open(path, error), error.CStr());
+	return words;
+}
+
+static void UwAdd(Spell::UserWords& words, const char* word) {
+	Core::String error;
+	assert_true(words.Add(Core::StringView(word), error), error.CStr());
+}
+
+static Core::String UwListed(const Spell::UserWords& words) { return Core::Join(words.Words(), ","); }
+
+[test("spell.userwords")]
+class SpellUserWordsTests
+{
+	[test("the_file_is_words_txt_in_the_shared_config_folder")]
+	public static void Path() {
+		AppKit::FolderEnvironment windows;
+		windows.m_Rules = AppKit::FolderRules::Windows;
+		windows.m_AppData = Core::String("C:\\Users\\Ann\\AppData\\Roaming");
+		assert_se("C:/Users/Ann/AppData/Roaming/ToolSuite/Shared/words.txt", Spell::UserWordsPath(windows).Normalized().CStr(), "Windows: the roaming folder");
+		AppKit::FolderEnvironment xdg;
+		xdg.m_Rules = AppKit::FolderRules::Xdg;
+		xdg.m_Home = Core::String("/home/ann");
+		assert_se("/home/ann/.config/toolsuite/shared/words.txt", Spell::UserWordsPath(xdg).Normalized().CStr(), "Linux: under ~/.config, lowercased");
+		assert_true(Spell::UserWordsPath(AppKit::FolderEnvironment()).IsEmpty(), "no base folder: no path");
+	}
+
+	[test("words_added_and_removed_come_back_from_the_file")]
+	public static void RoundTrip() {
+		const Core::String root = UwFolder();
+		const FS::Path path = FS::Path(root.View()) / "Shared" / "words.txt";
+		Spell::UserWords words = UwOpened(path);
+		assert_eq(0, words.Words().Count(), "a file that is not there: no words");
+		UwAdd(words, "Zentrix");
+		UwAdd(words, "  Quorlax ");
+		UwAdd(words, "Zentrix");
+		assert_se("Zentrix,Quorlax", UwListed(words).CStr(), "in the order added, once");
+		assert_se("Zentrix\nQuorlax\n", UwText(path).CStr(), "a word a line");
+		Spell::UserWords other = UwOpened(path);
+		assert_true(other.Contains(Core::StringView("Zentrix")) && other.Contains(Core::StringView("Quorlax")) && !other.Contains(Core::StringView("zentrix")), "read by another, as written");
+		Core::String error;
+		assert_true(other.Remove(Core::StringView("Zentrix"), error), error.CStr());
+		assert_true(other.Remove(Core::StringView("Never"), error), "removing what is not there is fine");
+		assert_se("Quorlax\n", UwText(path).CStr(), "gone from the file");
+		assert_se("Quorlax", UwListed(UwOpened(path)).CStr(), "and from a fresh read");
+		FS::RemoveAll(root.CStr());
+	}
+
+	[test("hand_written_lines_and_comments_are_kept")]
+	public static void Comments() {
+		const Core::String root = UwFolder();
+		const FS::Path path = FS::Path(root.View()) / "words.txt";
+		UwWrite(path, "\xEF\xBB\xBF# my words\r\nfoo # a note\r\n\r\nbar\r\n");
+		Spell::UserWords words = UwOpened(path);
+		assert_se("foo,bar", UwListed(words).CStr(), "comments are no words; a BOM and CR LF are read");
+		UwAdd(words, "baz");
+		assert_se("# my words\nfoo # a note\n\nbar\nbaz\n", UwText(path).CStr(), "a write keeps the other lines");
+		Core::String error;
+		assert_true(words.Remove(Core::StringView("foo"), error), error.CStr());
+		assert_se("# my words\n\nbar\nbaz\n", UwText(path).CStr(), "a removed word takes its line, not the comments");
+		FS::RemoveAll(root.CStr());
+	}
+
+	[test("an_app_sees_the_words_another_adds_when_it_reloads")]
+	public static void Reload() {
+		const Core::String root = UwFolder();
+		const FS::Path path = FS::Path(root.View()) / "Shared" / "words.txt";
+		Spell::UserWords first = UwOpened(path);
+		Spell::UserWords second = UwOpened(path);
+		UwAdd(first, "alpha");
+		bool changed = false;
+		Core::String error;
+		assert_true(second.Reload(changed, error) && changed, "the file appeared");
+		assert_true(second.Contains(Core::StringView("alpha")), "alpha is seen");
+		assert_true(second.Reload(changed, error) && !changed, "nothing since");
+		UwAdd(first, "beta");
+		UwAdd(second, "gamma");
+		assert_se("alpha,beta,gamma", UwListed(second).CStr(), "an add reads the file first: beta is not lost");
+		assert_se("alpha\nbeta\ngamma\n", UwText(path).CStr(), "in the file");
+		assert_true(first.Reload(changed, error) && changed && first.Contains(Core::StringView("gamma")), "and the first sees gamma");
+		assert_true(FS::RemoveFile(path.CStr()), "the file is deleted");
+		assert_true(first.Reload(changed, error) && changed && first.Words().IsEmpty(), "a deleted file is no words");
+		FS::RemoveAll(root.CStr());
+	}
+
+	[test("what_is_no_word_is_refused_and_the_file_stays")]
+	public static void Refused() {
+		const Core::String root = UwFolder();
+		const FS::Path path = FS::Path(root.View()) / "words.txt";
+		Spell::UserWords words = UwOpened(path);
+		const char*[5] bad = { "", "   ", "two words", "line\nbreak", "#comment" };
+		for (const char* word : bad) {
+			Core::String error;
+			assert_true(!words.Add(Core::StringView(word), error) && !error.IsEmpty(), word);
+		}
+		assert_true(!FS::FileExists(path.CStr()) && words.Words().IsEmpty(), "nothing was written");
+		FS::RemoveAll(root.CStr());
+	}
+
+	[test("a_checker_takes_the_words_of_the_file")]
+	public static void WithChecker() {
+		const Core::String root = UwFolder();
+		const FS::Path path = FS::Path(root.View()) / "words.txt";
+		Spell::UserWords words = UwOpened(path);
+		UwAdd(words, "Zentrix");
+		Spell::Checker checker;
+		Core::String error;
+		assert_true(checker.LoadDictionary(Spell::DefaultDictionaryFolder().View(), Core::StringView("en_US"), error), error.CStr());
+		assert_true(!checker.IsCorrect(Core::StringView("Zentrix")), "unknown at first");
+		checker.SetUserWords(words.Words());
+		assert_true(checker.IsCorrect(Core::StringView("Zentrix")) && checker.IsCorrect(Core::StringView("zentrix's")) == false, "the user's word is right; case as listed");
+		FS::RemoveAll(root.CStr());
+	}
+}

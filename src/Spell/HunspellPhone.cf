@@ -1,0 +1,213 @@
+// PHONE (Hunspell.ch): a word's phonetic code by aspell's rules (http://aspell.net/man-html/Phonetic-Code.html), as
+// Hunspell's phonet makes it, and the stems that sound like a misspelling as suggestions.
+//
+// A rule's search string is letters, then marks: "(ABC)" one of these letters follows; each '-' leaves one letter of
+// the match unreplaced; '<' puts the replacement back into the word and reads it again; a digit is the rule's priority
+// (5 by default); '^' only at the word's start, '$' only at its end, "^^" the word's start and the rest read anew. A
+// rule fitting at one letter gives way to a rule of higher priority fitting at the last letter it matched (a follow-up
+// rule). A letter no rule fits is dropped.
+
+include "Spell/Hunspell.ch"
+
+namespace Spell
+{
+	const int64 c_PhoneRoots = 100;        // the stems kept by sound
+	const int64 c_PhoneMost = 2;           // suggestions by sound at most (Hunspell's)
+	const int64 c_PhoneLengthMost = 3;     // how many letters longer or shorter a stem may be
+	const int32 c_PhoneRootLeast = 3;      // the n-gram likeness a stem needs to be compared by sound
+	const int32 c_DefaultPriority = 5;
+	const int32 c_PhonePenalty = 50;       // found by sound, after the edits of the same distance
+
+	struct SoundingStem
+	{
+		public int64 m_Index;
+		public int32 m_Score;
+	}
+
+	static int32 LetterAt(const Word& word, int64 i) { return i >= 0 && i < word.Count() ? word[i] : 0; }
+
+	// A letter for the rules' '^' and '$': what is not one ends a word. Any letter past ASCII counts, as in phonet.
+	static bool PhoneLetter(int32 c) { return c >= 0x80 || IsLetter(c); }
+
+	static bool IsRuleMark(int32 c) { return IsDigit(c) || c == '(' || c == '-' || c == '<' || c == '^' || c == '$'; }
+
+	// `c` is in `rule` from `from` to its end (phonet looks past the ')' too).
+	static bool RuleHas(const Word& rule, int64 from, int32 c) {
+		for (int64 k = from; k < rule.Count(); ++k)
+			if (rule[k] == c) return true;
+		return false;
+	}
+
+	static bool RuleHasText(const Word& rule, const char* text) {
+		Word part = Decode(Core::StringView(text));
+		for (int64 at = 1; at + part.Count() <= rule.Count(); ++at) {
+			bool same = true;
+			for (int64 k = 0; k < part.Count() && same; ++k) same = rule[at + k] == part[k];
+			if (same) return true;
+		}
+		return false;
+	}
+
+	// How far `rule`'s letters (and its "(...)" letter) match `word` from `i`: `k` letters, `s` where the rule's marks
+	// begin.
+	static void MatchRule(const Word& rule, const Word& word, int64 i, int64& k, int64& s) {
+		k = 1;
+		s = 1;
+		while (s < rule.Count() && LetterAt(word, i + k) == rule[s] && !IsRuleMark(rule[s])) {
+			k += 1;
+			s += 1;
+		}
+		if (LetterAt(rule, s) != '(') return;
+		const int32 next = LetterAt(word, i + k);
+		if (!PhoneLetter(next) || !RuleHas(rule, s + 1, next)) return;
+		k += 1;
+		while (s < rule.Count() && rule[s] != ')') s += 1;
+		if (LetterAt(rule, s) == ')') s += 1;
+	}
+
+	// Whether a rule of higher priority (`winner`) fits at the last letter the rule matched (`k` letters from `i`,
+	// priority `p`): then that rule is the one used, when its turn comes.
+	static bool FollowUpWins(const PhoneTable& table, const Word& word, int64 i, int64 k, int32 p, int32& winner) {
+		const int32 last = LetterAt(word, i + k - 1);
+		const int64* first = table.m_First.Find(last);
+		if (first == nullptr || LetterAt(word, i + k) == 0) return false;
+		for (int64 n = *first; n < table.m_Search.Count() && LetterAt(table.m_Search[n], 0) == last; ++n) {
+			const Word& rule = table.m_Search[n];
+			int64 matched = 0;
+			int64 s = 0;
+			MatchRule(rule, word, i + k - 1, matched, s);
+			const int64 k0 = k - 1 + matched;
+			while (LetterAt(rule, s) == '-') s += 1;
+			if (LetterAt(rule, s) == '<') s += 1;
+			int32 priority = c_DefaultPriority;
+			if (IsDigit(LetterAt(rule, s))) {
+				priority = LetterAt(rule, s) - '0';
+				s += 1;
+			}
+			const int32 mark = LetterAt(rule, s);
+			if (mark != 0 && !(mark == '$' && !PhoneLetter(LetterAt(word, i + k0)))) continue;
+			// a rule that matches no further is a piece of this one; one of lower priority gives way
+			if (k0 == k || priority < p) continue;
+			winner = priority;
+			return true;
+		}
+		return false;
+	}
+
+	Word PhoneticCode(const PhoneTable& table, const Word& input) {
+		const int64 longest = input.Count();
+		Word word = input;
+		Word target;
+		int64 i = 0;
+		int64 k = 0;
+		int32 marked = -1;      // the mark after the last rule tried's letters (0: the rule used had no '<')
+		bool restarted = false; // the last letter came from a '<' rule
+		while (i < word.Count()) {
+			int32 c = word[i];
+			bool again = false;
+			const int64* first = table.m_First.Find(c);
+			for (int64 n = first != nullptr ? *first : table.m_Search.Count(); n < table.m_Search.Count() && LetterAt(table.m_Search[n], 0) == c; ++n) {
+				const Word& rule = table.m_Search[n];
+				int64 s = 0;
+				MatchRule(rule, word, i, k, s);
+				marked = LetterAt(rule, s);
+				const int64 matched = k;
+				while (LetterAt(rule, s) == '-' && k > 1) {
+					k -= 1;
+					s += 1;
+				}
+				if (LetterAt(rule, s) == '<') s += 1;
+				int32 priority = c_DefaultPriority;
+				if (IsDigit(LetterAt(rule, s))) {
+					priority = LetterAt(rule, s) - '0';
+					s += 1;
+				}
+				if (LetterAt(rule, s) == '^' && LetterAt(rule, s + 1) == '^') s += 1;
+				const int32 mark = LetterAt(rule, s);
+				const bool atStart = i == 0 || !PhoneLetter(LetterAt(word, i - 1));
+				const bool atEnd = !PhoneLetter(LetterAt(word, i + matched));
+				const bool fits = mark == 0
+					|| (mark == '^' && atStart && (LetterAt(rule, s + 1) != '$' || atEnd))
+					|| (mark == '$' && i > 0 && PhoneLetter(LetterAt(word, i - 1)) && atEnd);
+				if (!fits) continue;
+				// the letter is left to the rule that follows up; dropped if no later rule fits it (unless that one's
+				// priority is 0, as in phonet)
+				if (k > 1 && marked != '-' && FollowUpWins(table, word, i, k, priority, marked)) continue;
+				const Word& replacement = table.m_Replace[n];
+				const bool rereads = RuleHas(rule, 1, '<');
+				marked = rereads ? 1 : 0;
+				if (rereads && !restarted) {
+					if (target.Count() > 0 && replacement.Count() > 0 && (target[target.Count() - 1] == c || target[target.Count() - 1] == replacement[0])) target.RemoveAt(target.Count() - 1);
+					again = true;
+					restarted = true;
+					int64 put = 0;
+					while (put < replacement.Count() && i + put < word.Count()) {
+						word[i + put] = replacement[put];
+						put += 1;
+					}
+					if (k > put) word.RemoveRange(i + put, i + k);
+					c = LetterAt(word, i);
+				}
+				else {
+					i += k - 1;
+					restarted = false;
+					int64 r = 0;
+					while (r + 1 < replacement.Count() && target.Count() < longest) {
+						if (target.Count() == 0 || target[target.Count() - 1] != replacement[r]) target.Push(replacement[r]);
+						r += 1;
+					}
+					c = LetterAt(replacement, r);
+					if (RuleHasText(rule, "^^")) {
+						if (c != 0) target.Push(c);
+						word.RemoveRange(0, i + 1);
+						i = 0;
+						again = true;
+					}
+				}
+				break;
+			}
+			if (again) continue;
+			if (k != 0 && marked == 0 && target.Count() < longest && c != 0) target.Push(c);
+			i += 1;
+			restarted = false;
+			k = 0;
+		}
+		return target;
+	}
+
+	// Hunspell's search by sound: the stems most like the word by n-grams compared by their phonetic codes, the best of
+	// them by how like the word they are written.
+	void HunspellDictionary::PhoneticSuggestions(const Word& word, Core::Array<Suggestion>& found, Core::HashSet<Core::String>& seen) const {
+		if (m_Phone.m_Search.Count() == 0) return;
+		const Word lower = Lowered(word);
+		const Word code = PhoneticCode(m_Phone, Uppered(word));
+		const int64 n = lower.Count();
+		const LookupMode suggesting = ModeOf(true, false);
+		Core::Array<SoundingStem> roots;
+		for (int64 i = 0; i < m_Entries.Count(); ++i) {
+			const Word& stem = m_LowerStems[i];
+			const int64 difference = n > stem.Count() ? n - stem.Count() : stem.Count() - n;
+			if (difference > c_PhoneLengthMost || !UsableAsRoot(m_Entries[i], suggesting)) continue;
+			if (NgramScore(3, lower, stem, c_LongerWorse) + LeftCommon(lower, stem) < c_PhoneRootLeast) continue;
+			SoundingStem sounding;
+			sounding.m_Index = i;
+			sounding.m_Score = 2 * NgramScore(3, code, PhoneticCode(m_Phone, Uppered(m_Entries[i].m_Word)), c_LongerWorse);
+			roots.Push(sounding);
+		}
+		roots.SortBy([](const SoundingStem& a, const SoundingStem& b) -> bool { return a.m_Score > b.m_Score || (a.m_Score == b.m_Score && a.m_Index < b.m_Index); });
+		while (roots.Count() > c_PhoneRoots) roots.RemoveAt(roots.Count() - 1);
+		for (SoundingStem& root : roots) {
+			const Word& stem = m_LowerStems[root.m_Index];
+			const int64 difference = n > stem.Count() ? n - stem.Count() : stem.Count() - n;
+			root.m_Score += 2 * CommonSubsequence(lower, stem) - (int32)difference + LeftCommon(lower, stem);
+		}
+		roots.SortBy([](const SoundingStem& a, const SoundingStem& b) -> bool { return a.m_Score > b.m_Score || (a.m_Score == b.m_Score && a.m_Index < b.m_Index); });
+		int64 offered = 0;
+		for (const SoundingStem& root : roots) {
+			if (offered == c_PhoneMost) break;
+			const int64 before = found.Count();
+			Offer(m_Entries[root.m_Index].m_Word, -c_PhonePenalty, word, found, seen);
+			if (found.Count() > before) offered += 1;
+		}
+	}
+}

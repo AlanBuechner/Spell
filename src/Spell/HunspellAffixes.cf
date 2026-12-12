@@ -1,0 +1,179 @@
+// The affixes a word may be made of (Hunspell.ch), as Hunspell finds them: a prefix, a suffix, both (a cross product), or
+// two suffixes - `[prefix] stem [inner suffix] [suffix]` - each allowed by the stem's flags or by another affix's own
+// (twofold affixes). An affix whose own flags hold NEEDAFFIX makes no word alone, one with CIRCUMFIX comes only with a
+// prefix or suffix that has it too, one with ONLYINCOMPOUND only inside compounds. And the pieces a word is checked in
+// at its BREAK points.
+
+include "Spell/Hunspell.ch"
+
+namespace Spell
+{
+	// Hunspell's: a word broken at this many points or more is not checked in pieces.
+	const int64 c_BreaksMost = 10;
+
+	// Where `part` is in `word` from `from`; -1 when it is not.
+	static int64 IndexOfWord(const Word& word, const Word& part, int64 from) {
+		for (int64 at = from; at + part.Count() <= word.Count(); ++at) {
+			bool same = true;
+			for (int64 k = 0; k < part.Count() && same; ++k) same = word[at + k] == part[k];
+			if (same) return at;
+		}
+		return -1;
+	}
+
+	bool HunspellDictionary::Continues(const AffixRule& rule, Flag flag) const {
+		return flag != 0 && rule.m_Continuation.Contains(flag);
+	}
+
+	// `word` less the suffix `rule` adds, with what it strips put back; false when nothing is left of the word (unless
+	// FULLSTRIP) or the stem is not what the rule's condition asks.
+	bool HunspellDictionary::StemOfSuffix(const AffixRule& rule, const Word& word, Word& stem) const {
+		if (!EndsWithWord(word, rule.m_Affix)) return false;
+		const int64 left = word.Count() - rule.m_Affix.Count();
+		if (left == 0 && !m_FullStrip) return false;
+		stem = Slice(word, 0, left);
+		stem.Append(rule.m_Strip);
+		return Matches(rule, stem);
+	}
+
+	bool HunspellDictionary::StemOfPrefix(const AffixRule& rule, const Word& word, Word& stem) const {
+		if (!StartsWithWord(word, rule.m_Affix)) return false;
+		if (word.Count() == rule.m_Affix.Count() && !m_FullStrip) return false;
+		stem = rule.m_Strip;
+		stem.Append(Slice(word, rule.m_Affix.Count(), word.Count()));
+		return Matches(rule, stem);
+	}
+
+	// Whether `suffix` may be taken off at all: with `prefix` (unless null) as a circumfix asks; not one only compounds
+	// take; and when it needs another affix, it has one - the suffix after it (`continued`, a twofold affix's) or a prefix
+	// that needs none.
+	bool HunspellDictionary::SuffixApplies(const AffixRule* prefix, const AffixRule& suffix, Flag continued) const {
+		if (m_Circumfix != 0 && Continues(suffix, m_Circumfix) != (prefix != nullptr && Continues(*prefix, m_Circumfix))) return false;
+		if (Continues(suffix, m_OnlyInCompound)) return false;
+		if (continued == 0 && Continues(suffix, m_NeedAffix)) return prefix != nullptr && !Continues(*prefix, m_NeedAffix);
+		return true;
+	}
+
+	// A stem `stem` that takes `suffix` (its flag, or `prefix`'s own flags allow it) and `prefix`, unless null (its flag,
+	// or the suffix's own flags allow it).
+	bool HunspellDictionary::HasRootTaking(const Word& stem, const AffixRule& suffix, const AffixRule* prefix, const LookupMode& mode) const {
+		for (const StemEntry* entry = FirstEntry(stem); entry != nullptr; entry = NextEntry(entry)) {
+			if (!UsableAsRoot(*entry, mode)) continue;
+			if (!HasFlag(*entry, suffix.m_Flag) && !(prefix != nullptr && Continues(*prefix, suffix.m_Flag))) continue;
+			if (prefix != nullptr && !HasFlag(*entry, prefix->m_Flag) && !Continues(suffix, prefix->m_Flag)) continue;
+			return true;
+		}
+		return false;
+	}
+
+	bool HunspellDictionary::Affixed(const Word& word, const LookupMode& mode) const {
+		if (word.Count() == 0) return false;
+		if (ByPrefix(word, mode) || BySuffix(word, nullptr, 0, mode)) return true;
+		if (m_Continued.IsEmpty()) return false;
+		return ByTwoSuffixes(word, nullptr, mode) || ByPrefixAndTwoSuffixes(word, mode);
+	}
+
+	// A prefix off `word` leaves a stem that takes it - alone, or with a suffix (a cross product: both combine).
+	bool HunspellDictionary::ByPrefix(const Word& word, const LookupMode& mode) const {
+		const Core::Array<int64>* lettered = m_PrefixesByFirst.Find(word[0]);
+		Word stem;
+		for (int32 pass = 0; pass < 2; ++pass) {
+			const Core::Array<int64>* rules = pass == 0 ? &m_EmptyPrefixes : lettered;
+			if (rules == nullptr) continue;
+			for (int64 index : *rules) {
+				const AffixRule& rule = m_Rules[index];
+				if (Continues(rule, m_OnlyInCompound) || !StemOfPrefix(rule, word, stem)) continue;
+				const bool alone = !Continues(rule, m_NeedAffix) && !Continues(rule, m_Circumfix);
+				if (alone && HasRootWith(stem, rule.m_Flag, mode)) return true;
+				if (rule.m_Cross && BySuffix(stem, &rule, 0, mode)) return true;
+			}
+		}
+		return false;
+	}
+
+	// A suffix off `word` leaves a stem that takes it - and `prefix`, already off, unless null. `continued`: the flag of
+	// the suffix outside this one (a twofold affix's), which this one's own flags must allow; 0 for none.
+	bool HunspellDictionary::BySuffix(const Word& word, const AffixRule* prefix, Flag continued, const LookupMode& mode) const {
+		const Core::Array<int64>* lettered = word.Count() > 0 ? m_SuffixesByLast.Find(word[word.Count() - 1]) : nullptr;
+		Word stem;
+		for (int32 pass = 0; pass < 2; ++pass) {
+			const Core::Array<int64>* rules = pass == 0 ? &m_EmptySuffixes : lettered;
+			if (rules == nullptr) continue;
+			for (int64 index : *rules) {
+				const AffixRule& rule = m_Rules[index];
+				if ((prefix != nullptr && !rule.m_Cross) || (continued != 0 && !Continues(rule, continued))) continue;
+				if (!SuffixApplies(prefix, rule, continued) || !StemOfSuffix(rule, word, stem)) continue;
+				if (HasRootTaking(stem, rule, prefix, mode)) return true;
+			}
+		}
+		return false;
+	}
+
+	// Two suffixes off `word`, the inner one's own flags allowing the outer; `prefix` already off, unless null (then the
+	// outer suffix's own flags may allow it instead of the stem).
+	bool HunspellDictionary::ByTwoSuffixes(const Word& word, const AffixRule* prefix, const LookupMode& mode) const {
+		const Core::Array<int64>* lettered = word.Count() > 0 ? m_SuffixesByLast.Find(word[word.Count() - 1]) : nullptr;
+		Word rest;
+		for (int32 pass = 0; pass < 2; ++pass) {
+			const Core::Array<int64>* rules = pass == 0 ? &m_EmptySuffixes : lettered;
+			if (rules == nullptr) continue;
+			for (int64 index : *rules) {
+				const AffixRule& outer = m_Rules[index];
+				if (!m_Continued.Contains(outer.m_Flag) || (prefix != nullptr && !outer.m_Cross)) continue;
+				if (!StemOfSuffix(outer, word, rest)) continue;
+				const AffixRule* crossed = prefix != nullptr && !Continues(outer, prefix->m_Flag) ? prefix : nullptr;
+				if (BySuffix(rest, crossed, outer.m_Flag, mode)) return true;
+			}
+		}
+		return false;
+	}
+
+	bool HunspellDictionary::ByPrefixAndTwoSuffixes(const Word& word, const LookupMode& mode) const {
+		const Core::Array<int64>* lettered = m_PrefixesByFirst.Find(word[0]);
+		Word stem;
+		for (int32 pass = 0; pass < 2; ++pass) {
+			const Core::Array<int64>* rules = pass == 0 ? &m_EmptyPrefixes : lettered;
+			if (rules == nullptr) continue;
+			for (int64 index : *rules) {
+				const AffixRule& rule = m_Rules[index];
+				if (!rule.m_Cross || !StemOfPrefix(rule, word, stem)) continue;
+				if (ByTwoSuffixes(stem, &rule, mode)) return true;
+			}
+		}
+		return false;
+	}
+
+	// `word` right in pieces at its break points, as Hunspell checks it: a pattern at its start ("^-") or end ("-$")
+	// leaves the rest to check; one inside it, both sides - at its second place first (a listed word with a break in
+	// it: "e-mail-foo"), then its first.
+	bool HunspellDictionary::ByBreaks(const Word& word) const {
+		if (m_Breaks.Count() == 0) return false;
+		int64 points = 0;
+		for (const Word& pattern : m_Breaks) {
+			if (pattern.Count() == 0) continue;
+			for (int64 at = IndexOfWord(word, pattern, 0); at >= 0; at = IndexOfWord(word, pattern, at + pattern.Count())) points += 1;
+		}
+		if (points >= c_BreaksMost) return false;
+		const int64 n = word.Count();
+		for (const Word& pattern : m_Breaks) {
+			const int64 length = pattern.Count();
+			if (length <= 1 || length > n) continue;
+			if (pattern[0] == '^' && StartsWithWord(word, Slice(pattern, 1, length)) && CheckConverted(Slice(word, length - 1, n))) return true;
+			if (pattern[length - 1] == '$' && EndsWithWord(word, Slice(pattern, 0, length - 1)) && CheckConverted(Slice(word, 0, n - length + 1))) return true;
+		}
+		for (int32 pass = 0; pass < 2; ++pass) {
+			for (const Word& pattern : m_Breaks) {
+				const int64 length = pattern.Count();
+				if (length == 0) continue;
+				int64 found = IndexOfWord(word, pattern, 0);
+				if (found <= 0 || found >= n - length) continue;
+				if (pass == 0) {
+					const int64 second = IndexOfWord(word, pattern, found + 1);
+					if (second > 0 && second < n - length) found = second;
+				}
+				if (CheckConverted(Slice(word, found + length, n)) && CheckConverted(Slice(word, 0, found))) return true;
+			}
+		}
+		return false;
+	}
+}

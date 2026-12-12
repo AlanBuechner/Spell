@@ -1,0 +1,173 @@
+include "Spell/Letters.ch"
+
+namespace Spell
+{
+	// Latin Extended-A pairs its letters upper then lower, but for runs that pair them lower then upper.
+	static bool UpperFirstInPair(int32 c) {
+		if (c >= 0x139 && c <= 0x148) return false;
+		if (c >= 0x179 && c <= 0x17E) return false;
+		return true;
+	}
+
+	static bool InLatinExtendedPairs(int32 c) {
+		return (c >= 0x100 && c <= 0x12F) || (c >= 0x132 && c <= 0x137) || (c >= 0x139 && c <= 0x148) || (c >= 0x14A && c <= 0x177) || (c >= 0x179 && c <= 0x17E);
+	}
+
+	static bool InCyrillicPairs(int32 c) {
+		return (c >= 0x460 && c <= 0x481) || (c >= 0x48A && c <= 0x4BF) || (c >= 0x4D0 && c <= 0x52F);
+	}
+
+	bool IsDigit(int32 c) { return c >= '0' && c <= '9'; }
+
+	bool IsLetter(int32 c) {
+		if (c < 0x80) return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+		if (c == 0xAA || c == 0xB5 || c == 0xBA) return true;
+		if (c >= 0xC0 && c <= 0x24F) return c != 0xD7 && c != 0xF7;
+		if (c >= 0x250 && c <= 0x2AF) return true;   // IPA
+		if (c >= 0x370 && c <= 0x3FF) return c != 0x37E && c != 0x384 && c != 0x385 && c != 0x387;
+		if (c >= 0x400 && c <= 0x52F) return c < 0x482 || c > 0x489;
+		if (c >= 0x531 && c <= 0x587) return true;   // Armenian
+		if (c >= 0x5D0 && c <= 0x5EA) return true;   // Hebrew
+		if (c >= 0x620 && c <= 0x64A) return true;   // Arabic
+		if (c >= 0x1E00 && c <= 0x1FFF) return true; // Latin and Greek extended
+		if (c >= 0x3040 && c <= 0x30FF) return true; // kana
+		if (c >= 0x4E00 && c <= 0x9FFF) return true; // CJK
+		if (c >= 0xAC00 && c <= 0xD7A3) return true; // Hangul
+		return false;
+	}
+
+	int32 LowerOf(int32 c) {
+		if (c < 0x80) return c >= 'A' && c <= 'Z' ? c + 32 : c;
+		if (c >= 0xC0 && c <= 0xDE) return c == 0xD7 ? c : c + 32;
+		if (c == 0x130) return 'i';
+		if (c == 0x178) return 0xFF;
+		if (InLatinExtendedPairs(c)) {
+			const bool even = (c & 1) == 0;
+			const bool upper = UpperFirstInPair(c) ? even : !even;
+			return upper ? c + 1 : c;
+		}
+		if (c == 0x386) return 0x3AC;
+		if (c >= 0x388 && c <= 0x38A) return c + 37;
+		if (c == 0x38C) return 0x3CC;
+		if (c == 0x38E || c == 0x38F) return c + 63;
+		if (c >= 0x391 && c <= 0x3AB) return c == 0x3A2 ? c : c + 32;
+		if (c >= 0x400 && c <= 0x40F) return c + 80;
+		if (c >= 0x410 && c <= 0x42F) return c + 32;
+		if (InCyrillicPairs(c)) return (c & 1) == 0 ? c + 1 : c;
+		if (c >= 0x1E00 && c <= 0x1EFF) return (c & 1) == 0 ? c + 1 : c;
+		return c;
+	}
+
+	int32 UpperOf(int32 c) {
+		if (c < 0x80) return c >= 'a' && c <= 'z' ? c - 32 : c;
+		if (c == 0xB5) return 0x39C;
+		if (c >= 0xE0 && c <= 0xFE) return c == 0xF7 ? c : c - 32;
+		if (c == 0xFF) return 0x178;
+		if (c == 0x131) return 'I';
+		if (InLatinExtendedPairs(c)) {
+			const bool even = (c & 1) == 0;
+			const bool lower = UpperFirstInPair(c) ? !even : even;
+			return lower ? c - 1 : c;
+		}
+		if (c == 0x3AC) return 0x386;
+		if (c >= 0x3AD && c <= 0x3AF) return c - 37;
+		if (c == 0x3CC) return 0x38C;
+		if (c == 0x3CD || c == 0x3CE) return c - 63;
+		if (c == 0x3C2) return 0x3A3;
+		if (c >= 0x3B1 && c <= 0x3CB) return c - 32;
+		if (c >= 0x430 && c <= 0x44F) return c - 32;
+		if (c >= 0x450 && c <= 0x45F) return c - 80;
+		if (InCyrillicPairs(c)) return (c & 1) == 1 ? c - 1 : c;
+		if (c >= 0x1E00 && c <= 0x1EFF) return (c & 1) == 1 ? c - 1 : c;
+		return c;
+	}
+
+	bool IsUpper(int32 c) { return LowerOf(c) != c; }
+
+	bool IsLower(int32 c) { return UpperOf(c) != c; }
+
+	Word Decode(Core::StringView text) {
+		Word word;
+		int64 at = 0;
+		while (at < text.ByteLength()) {
+			int32 width = 1;
+			const int32 c = Core::DecodeUtf8(text.Data(), text.ByteLength(), at, width);
+			word.Push(c);
+			at += width < 1 ? 1 : width;
+		}
+		return word;
+	}
+
+	Core::String Encode(const Word& word) {
+		Core::StringBuilder text;
+		for (int32 c : word) text.AppendCodePoint(c);
+		return text.ToString();
+	}
+
+	bool SameWord(const Word& a, const Word& b) {
+		if (a.Count() != b.Count()) return false;
+		for (int64 i = 0; i < a.Count(); ++i)
+			if (a[i] != b[i]) return false;
+		return true;
+	}
+
+	Word Slice(const Word& word, int64 start, int64 end) {
+		Word part;
+		for (int64 i = start; i < end && i < word.Count(); ++i) part.Push(word[i]);
+		return part;
+	}
+
+	bool StartsWithWord(const Word& word, const Word& start) {
+		if (start.Count() > word.Count()) return false;
+		for (int64 i = 0; i < start.Count(); ++i)
+			if (word[i] != start[i]) return false;
+		return true;
+	}
+
+	bool EndsWithWord(const Word& word, const Word& end) {
+		if (end.Count() > word.Count()) return false;
+		const int64 offset = word.Count() - end.Count();
+		for (int64 i = 0; i < end.Count(); ++i)
+			if (word[offset + i] != end[i]) return false;
+		return true;
+	}
+
+	Word Lowered(const Word& word) {
+		Word lowered;
+		for (int32 c : word) lowered.Push(LowerOf(c));
+		return lowered;
+	}
+
+	Word Uppered(const Word& word) {
+		Word uppered;
+		for (int32 c : word) uppered.Push(UpperOf(c));
+		return uppered;
+	}
+
+	Word Titled(const Word& word) {
+		Word titled = Lowered(word);
+		if (titled.Count() > 0) titled[0] = UpperOf(titled[0]);
+		return titled;
+	}
+
+	Casing CasingOf(const Word& word) {
+		int64 uppers = 0;
+		int64 lowers = 0;
+		for (int32 c : word) {
+			if (IsUpper(c)) uppers += 1;
+			else if (IsLower(c)) lowers += 1;
+		}
+		if (uppers == 0) return Casing::Lower;
+		if (lowers == 0) return Casing::Upper;
+		if (uppers == 1 && word.Count() > 0 && IsUpper(word[0])) return Casing::Initial;
+		return Casing::Mixed;
+	}
+
+	Word Cased(const Word& word, Casing casing) {
+		if (casing == Casing::Upper) return Uppered(word);
+		if (casing != Casing::Initial || word.Count() == 0) return word;
+		Word cased = word;
+		cased[0] = UpperOf(cased[0]);
+		return cased;
+	}
+}

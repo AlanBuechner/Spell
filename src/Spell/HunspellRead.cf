@@ -1,0 +1,569 @@
+// Reading a Hunspell dictionary and checking words against it (Hunspell.ch); the affixes a word may be made of are
+// HunspellAffixes.cf's.
+
+include "Spell/Hunspell.ch"
+
+namespace Spell
+{
+	// The break points of a dictionary that names none (Hunspell's): inside a word, and at either end.
+	const char*[3] c_DefaultBreaks = { "-", "^-", "-$" };
+
+	// An affix file's line in fields: split on spaces and tabs.
+	static Core::Array<Core::StringView> FieldsOf(Core::StringView line) {
+		Core::Array<Core::StringView> fields;
+		int64 start = -1;
+		for (int64 i = 0; i <= line.ByteLength(); ++i) {
+			const bool space = i == line.ByteLength() || line.ByteAt(i) == ' ' || line.ByteAt(i) == '\t' || line.ByteAt(i) == '\r';
+			if (space) {
+				if (start >= 0) fields.Push(line.Substring(start, i - start));
+				start = -1;
+			}
+			else if (start < 0) start = i;
+		}
+		return fields;
+	}
+
+	static bool IsNumber(Core::StringView text) {
+		int64 value = 0;
+		return Core::ParseInt64(text, value);
+	}
+
+	// "0" is Hunspell's empty strip or affix.
+	static Word AffixText(Core::StringView text) {
+		if (text == "0") return Word();
+		return Decode(text);
+	}
+
+	static Core::String LineProblem(const char* file, int64 line, const char* what) {
+		Core::StringBuilder text;
+		Core::Format(&text, "{0} line {1}: {2}", file, line, what);
+		return text.ToString();
+	}
+
+	// An affix's condition: letters, '.', or [set] / [^set].
+	static Core::Array<ConditionPart> ConditionOf(Core::StringView text) {
+		Core::Array<ConditionPart> parts;
+		if (text == ".") return parts;
+		const Word letters = Decode(text);
+		int64 i = 0;
+		while (i < letters.Count()) {
+			ConditionPart part;
+			if (letters[i] == '[') {
+				i += 1;
+				if (i < letters.Count() && letters[i] == '^') {
+					part.m_Negated = true;
+					i += 1;
+				}
+				while (i < letters.Count() && letters[i] != ']') {
+					part.m_Letters.Push(letters[i]);
+					i += 1;
+				}
+				i += 1;
+			}
+			else {
+				if (letters[i] == '.') part.m_Any = true;
+				else part.m_Letters.Push(letters[i]);
+				i += 1;
+			}
+			parts.Push(part);
+		}
+		return parts;
+	}
+
+	static bool PartAllows(const ConditionPart& part, int32 c) {
+		if (part.m_Any) return true;
+		const bool listed = part.m_Letters.Contains(c);
+		return part.m_Negated ? !listed : listed;
+	}
+
+	static Replacement ReplacementOf(Core::StringView from, Core::StringView to) {
+		Replacement replacement;
+		Word source = Decode(from);
+		if (source.Count() > 1 && source[0] == '^') {
+			replacement.m_AtStart = true;
+			source.RemoveAt(0);
+		}
+		if (source.Count() > 1 && source[source.Count() - 1] == '$') {
+			replacement.m_AtEnd = true;
+			source.RemoveAt(source.Count() - 1);
+		}
+		replacement.m_From = source;
+		replacement.m_To = Decode(to);
+		for (int64 i = 0; i < replacement.m_To.Count(); ++i)
+			if (replacement.m_To[i] == '_') replacement.m_To[i] = ' ';
+		return replacement;
+	}
+
+	static void AddIndex(Core::HashMap<int32, Core::Array<int64>>& index, int32 key, int64 rule) {
+		Core::Array<int64>* rules = index.Find(key);
+		if (rules != nullptr) {
+			rules->Push(rule);
+			return;
+		}
+		Core::Array<int64> added;
+		added.Push(rule);
+		index.Insert(key, added);
+	}
+
+	// The value of the affix file's SET line; "" when it has none.
+	static Core::StringView EncodingOf(Core::StringView aff) {
+		for (Core::StringView line : aff.Split('\n')) {
+			const Core::Array<Core::StringView> fields = FieldsOf(line);
+			if (fields.Count() >= 2 && fields[0] == "SET") return fields[1];
+		}
+		return Core::StringView("");
+	}
+
+	static bool IsLatin1(Core::StringView encoding) { return encoding == "ISO8859-1" || encoding == "ISO-8859-1"; }
+	static bool IsLatin9(Core::StringView encoding) { return encoding == "ISO8859-15" || encoding == "ISO-8859-15"; }
+
+	// The letters ISO8859-15 has where ISO8859-1 has others.
+	static int32 Latin9Of(int32 byte) {
+		if (byte == 0xA4) return 0x20AC;
+		if (byte == 0xA6) return 0x160;
+		if (byte == 0xA8) return 0x161;
+		if (byte == 0xB4) return 0x17D;
+		if (byte == 0xB8) return 0x17E;
+		if (byte == 0xBC) return 0x152;
+		if (byte == 0xBD) return 0x153;
+		if (byte == 0xBE) return 0x178;
+		return byte;
+	}
+
+	Core::String LatinToUtf8(Core::StringView text, bool latin9) {
+		Word letters;
+		letters.Reserve(text.ByteLength());
+		for (int64 i = 0; i < text.ByteLength(); ++i) {
+			const int32 byte = text.ByteAt(i) & 0xFF;
+			letters.Push(latin9 ? Latin9Of(byte) : byte);
+		}
+		return Encode(letters);
+	}
+
+	Word ConvertedBy(const Core::Array<Replacement>& table, const Word& word) {
+		if (table.Count() == 0) return word;
+		Word converted;
+		int64 i = 0;
+		while (i < word.Count()) {
+			const Replacement* best = nullptr;
+			for (const Replacement& conversion : table) {
+				const int64 length = conversion.m_From.Count();
+				if (length == 0 || i + length > word.Count() || (best != nullptr && length <= best->m_From.Count())) continue;
+				bool same = true;
+				for (int64 k = 0; k < length && same; ++k) same = word[i + k] == conversion.m_From[k];
+				if (same) best = &conversion;
+			}
+			if (best == nullptr) {
+				converted.Push(word[i]);
+				i += 1;
+				continue;
+			}
+			converted.Append(best->m_To);
+			i += best->m_From.Count();
+		}
+		return converted;
+	}
+
+	// --- reading ---------------------------------------------------------------------------------------------------
+
+	bool HunspellDictionary::Load(Core::StringView aff, Core::StringView dic, Core::String& problem) {
+		const Core::StringView encoding = EncodingOf(aff);
+		if (!IsLatin1(encoding) && !IsLatin9(encoding)) return LoadText(aff, dic, problem);
+		const bool latin9 = IsLatin9(encoding);
+		const Core::String affText = LatinToUtf8(aff, latin9);
+		const Core::String dicText = LatinToUtf8(dic, latin9);
+		return LoadText(affText.View(), dicText.View(), problem);
+	}
+
+	bool HunspellDictionary::LoadText(Core::StringView aff, Core::StringView dic, Core::String& problem) {
+		m_CompoundMin = 3;
+		Core::Array<Core::StringView> affLines = aff.Split('\n');
+		for (int64 i = 0; i < affLines.Count(); ++i) {
+			Core::StringView line = affLines[i];
+			if (i == 0 && line.StartsWith(Core::StringView("\xEF\xBB\xBF"))) line = line.Substring(3, line.ByteLength() - 3);
+			Core::Array<Core::StringView> fields = FieldsOf(line);
+			if (fields.Count() == 0 || fields[0].StartsWith(Core::StringView("#"))) continue;
+			Core::String what;
+			if (!ReadAffixLine(fields, what)) {
+				problem = LineProblem("the affix file's", i + 1, what.CStr());
+				return false;
+			}
+		}
+		if (!m_BreaksRead)
+			for (const char* pattern : c_DefaultBreaks) m_Breaks.Push(Decode(Core::StringView(pattern)));
+		IndexAffixes();
+		Core::Array<Core::StringView> dicLines = dic.Split('\n');
+		for (int64 i = 0; i < dicLines.Count(); ++i) {
+			Core::StringView line = dicLines[i];
+			if (i == 0 && line.StartsWith(Core::StringView("\xEF\xBB\xBF"))) line = line.Substring(3, line.ByteLength() - 3);
+			if (i == 0 && IsNumber(line.Trimmed())) continue;
+			ReadWord(line);
+		}
+		if (m_Entries.Count() == 0) {
+			problem = Core::String("the word list has no words");
+			return false;
+		}
+		return true;
+	}
+
+	bool HunspellDictionary::ReadAffixLine(const Core::Array<Core::StringView>& fields, Core::String& problem) {
+		const Core::StringView key = fields[0];
+		const Core::StringView value = fields.Count() > 1 ? fields[1] : Core::StringView("");
+		if (key == "PFX" || key == "SFX") return ReadAffixRule(fields, problem);
+		if (key == "SET") {
+			if (value == "UTF-8" || value == "UTF8" || value.IsEmpty() || IsLatin1(value) || IsLatin9(value)) return true;
+			problem = (Core::String("the dictionary is in ") + value) + ", and only UTF-8, ISO8859-1 and ISO8859-15 are read";
+			return false;
+		}
+		if (key == "FLAG") {
+			if (value != "long" && value != "num" && value != "UTF-8") {
+				problem = Core::String("FLAG ") + value + " is no flag kind (long, num, UTF-8)";
+				return false;
+			}
+			m_FlagKind = Core::String(value);
+			return true;
+		}
+		if (key == "AF") {
+			if (IsNumber(value) && m_FlagAliases.Count() == 0) return true;
+			m_FlagAliases.Push(ParseFlags(value));
+			return true;
+		}
+		if (key == "TRY") m_Try = Decode(value);
+		else if (key == "NOSUGGEST") m_NoSuggest = ParseFlag(value);
+		else if (key == "FORBIDDENWORD") m_Forbidden = ParseFlag(value);
+		else if (key == "KEEPCASE") m_KeepCase = ParseFlag(value);
+		else if (key == "NEEDAFFIX" || key == "PSEUDOROOT") m_NeedAffix = ParseFlag(value);
+		else if (key == "ONLYINCOMPOUND") m_OnlyInCompound = ParseFlag(value);
+		else if (key == "CIRCUMFIX") m_Circumfix = ParseFlag(value);
+		else if (key == "FULLSTRIP") m_FullStrip = true;
+		else if (key == "COMPOUNDMIN") {
+			int64 least = 0;
+			if (Core::ParseInt64(value, least) && least > 0) m_CompoundMin = least;
+		}
+		else if (key == "COMPOUNDRULE") {
+			if (!m_CompoundCountRead && IsNumber(value)) {
+				m_CompoundCountRead = true;
+				return true;
+			}
+			return ReadCompoundRule(value, problem);
+		}
+		else if (key == "MAP") {
+			if (!m_MapCountRead && IsNumber(value)) {
+				m_MapCountRead = true;
+				return true;
+			}
+			ReadMap(value);
+		}
+		else if (key == "BREAK") {
+			// the first BREAK line counts the patterns: BREAK 0 is none, and no BREAK line at all the default ones
+			if (!m_BreaksRead && IsNumber(value)) {
+				m_BreaksRead = true;
+				return true;
+			}
+			m_BreaksRead = true;
+			if (!value.IsEmpty()) m_Breaks.Push(Decode(value));
+		}
+		else if (key == "PHONE" && fields.Count() >= 3) {
+			m_Phone.m_Search.Push(Decode(fields[1]));
+			m_Phone.m_Replace.Push(fields[2] == "_" ? Word() : Decode(fields[2]));
+		}
+		else if ((key == "REP" || key == "ICONV" || key == "OCONV") && fields.Count() >= 3) {
+			Replacement replacement = ReplacementOf(fields[1], fields[2]);
+			if (key == "REP") m_Replacements.Push(replacement);
+			else if (key == "ICONV") m_InputConversions.Push(replacement);
+			else m_OutputConversions.Push(replacement);
+		}
+		return true;
+	}
+
+	// "PFX A Y 1" (a header: the flag, whether it combines, how many rules) or "SFX D y ied/AB [^aeiou]y" (a rule; what
+	// follows the slash is the affix's own flags).
+	bool HunspellDictionary::ReadAffixRule(const Core::Array<Core::StringView>& fields, Core::String& problem) {
+		if (fields.Count() < 4) {
+			problem = Core::String("an affix line needs a flag and at least two more fields");
+			return false;
+		}
+		const bool prefix = fields[0] == "PFX";
+		const Flag flag = ParseFlag(fields[1]);
+		const int64 key = (int64)flag * 2 + (prefix ? 1 : 0);
+		if (fields.Count() == 4 && (fields[2] == "Y" || fields[2] == "N") && IsNumber(fields[3])) {
+			m_CrossOf.Insert(key, fields[2] == "Y");
+			return true;
+		}
+		AffixRule rule;
+		rule.m_Flag = flag;
+		rule.m_Prefix = prefix;
+		rule.m_Cross = m_CrossOf.Get(key);
+		rule.m_Strip = AffixText(fields[2]);
+		Core::StringView affix = fields[3];
+		const int64 slash = affix.IndexOf('/', 0);
+		if (slash >= 0) {
+			rule.m_Continuation = ParseFlags(affix.Substring(slash + 1, affix.ByteLength() - slash - 1));
+			affix = affix.Substring(0, slash);
+		}
+		rule.m_Affix = AffixText(affix);
+		rule.m_Condition = ConditionOf(fields.Count() > 4 ? fields[4] : Core::StringView("."));
+		m_Rules.Push(rule);
+		return true;
+	}
+
+	// "n*1t": flags, each followed by '*' (any number of times) or '?' (at most once); (flag) for long and number flags.
+	bool HunspellDictionary::ReadCompoundRule(Core::StringView text, Core::String& problem) {
+		Core::Array<CompoundStep> rule;
+		const Word letters = Decode(text);
+		int64 i = 0;
+		while (i < letters.Count()) {
+			CompoundStep step;
+			if (letters[i] == '(') {
+				int64 end = i + 1;
+				while (end < letters.Count() && letters[end] != ')') end += 1;
+				step.m_Flag = ParseFlag(Encode(Slice(letters, i + 1, end)).View());
+				i = end + 1;
+			}
+			else {
+				step.m_Flag = letters[i];
+				i += 1;
+			}
+			if (i < letters.Count() && letters[i] == '*') {
+				step.m_Times = c_Any;
+				i += 1;
+			}
+			else if (i < letters.Count() && letters[i] == '?') {
+				step.m_Times = c_Optional;
+				i += 1;
+			}
+			rule.Push(step);
+		}
+		if (rule.Count() == 0) {
+			problem = Core::String("an empty COMPOUNDRULE");
+			return false;
+		}
+		m_CompoundRules.Push(rule);
+		return true;
+	}
+
+	// "uúü" or "ß(ss)": letters, or a few in parentheses, that are written for one another.
+	void HunspellDictionary::ReadMap(Core::StringView text) {
+		Core::Array<Word> group;
+		const Word letters = Decode(text);
+		int64 i = 0;
+		while (i < letters.Count()) {
+			if (letters[i] == '(') {
+				int64 end = i + 1;
+				while (end < letters.Count() && letters[end] != ')') end += 1;
+				if (end > i + 1) group.Push(Slice(letters, i + 1, end));
+				i = end + 1;
+				continue;
+			}
+			Word one;
+			one.Push(letters[i]);
+			group.Push(one);
+			i += 1;
+		}
+		if (group.Count() > 1) m_Maps.Push(group);
+	}
+
+	// "word/flags", a backslash before a slash that is part of the word; what follows a space or a tab is morphology.
+	void HunspellDictionary::ReadWord(Core::StringView line) {
+		Core::StringBuilder text;
+		Core::StringView flags;
+		int64 i = 0;
+		const int64 length = line.ByteLength();
+		while (i < length) {
+			const int32 c = line.ByteAt(i);
+			if (c == '\r' || c == '\t' || c == ' ') break;
+			if (c == '\\' && i + 1 < length && line.ByteAt(i + 1) == '/') {
+				text.AppendByte('/');
+				i += 2;
+				continue;
+			}
+			if (c == '/' && i > 0) {
+				int64 end = i + 1;
+				while (end < length && line.ByteAt(end) != '\r' && line.ByteAt(end) != '\t' && line.ByteAt(end) != ' ') end += 1;
+				flags = line.Substring(i + 1, end - i - 1);
+				break;
+			}
+			text.AppendByte(c);
+			i += 1;
+		}
+		if (text.IsEmpty()) return;
+		StemEntry entry;
+		entry.m_Word = Decode(text.View());
+		entry.m_Flags = ParseFlags(flags);
+		entry.m_Next = -1;
+		const Core::String key = Encode(entry.m_Word);
+		const int64 index = m_Entries.Count();
+		int64* first = m_Words.Find(key);
+		if (first != nullptr) {
+			int64 last = *first;
+			while (m_Entries[last].m_Next >= 0) last = m_Entries[last].m_Next;
+			m_Entries[last].m_Next = index;
+		}
+		else m_Words.Insert(key, index);
+		m_LowerStems.Push(Lowered(entry.m_Word));
+		m_Entries.Push(entry);
+	}
+
+	Flag HunspellDictionary::ParseFlag(Core::StringView text) const {
+		if (text.IsEmpty()) return 0;
+		if (m_FlagKind == "num") {
+			int64 number = 0;
+			return Core::ParseInt64(text, number) ? (Flag)number : 0;
+		}
+		const Word letters = Decode(text);
+		if (m_FlagKind == "long" && letters.Count() >= 2) return letters[0] * 65536 + letters[1];
+		return letters[0];
+	}
+
+	Core::Array<Flag> HunspellDictionary::ParseFlags(Core::StringView text) const {
+		Core::Array<Flag> flags;
+		if (text.IsEmpty()) return flags;
+		if (m_FlagAliases.Count() > 0) {
+			int64 named = 0;
+			if (Core::ParseInt64(text, named) && named >= 1 && named <= m_FlagAliases.Count()) return m_FlagAliases[named - 1];
+		}
+		if (m_FlagKind == "num") {
+			Core::Array<Core::StringView> numbers = text.Split(',');
+			for (Core::StringView number : numbers) flags.Push(ParseFlag(number));
+		}
+		else {
+			const Word letters = Decode(text);
+			const bool pairs = m_FlagKind == "long";
+			for (int64 i = 0; i < letters.Count(); i += pairs ? 2 : 1)
+				flags.Push(pairs && i + 1 < letters.Count() ? letters[i] * 65536 + letters[i + 1] : letters[i]);
+		}
+		flags.Sort();
+		return flags;
+	}
+
+	void HunspellDictionary::IndexAffixes() {
+		for (int64 i = 0; i < m_Rules.Count(); ++i) {
+			const AffixRule& rule = m_Rules[i];
+			AddIndex(m_RulesByFlag, rule.m_Flag, i);
+			for (Flag flag : rule.m_Continuation) m_Continued.Add(flag);
+			if (rule.m_Affix.Count() == 0) {
+				if (rule.m_Prefix) m_EmptyPrefixes.Push(i);
+				else m_EmptySuffixes.Push(i);
+			}
+			else if (rule.m_Prefix) AddIndex(m_PrefixesByFirst, rule.m_Affix[0], i);
+			else AddIndex(m_SuffixesByLast, rule.m_Affix[rule.m_Affix.Count() - 1], i);
+		}
+		for (int64 i = 0; i < m_Phone.m_Search.Count(); ++i) {
+			const Word& search = m_Phone.m_Search[i];
+			if (search.Count() > 0 && !m_Phone.m_First.Contains(search[0])) m_Phone.m_First.Insert(search[0], i);
+		}
+	}
+
+	// --- checking --------------------------------------------------------------------------------------------------
+
+	bool HasFlag(const StemEntry& entry, Flag flag) {
+		if (flag == 0) return false;
+		for (Flag f : entry.m_Flags)
+			if (f == flag) return true;
+		return false;
+	}
+
+	const StemEntry* HunspellDictionary::FirstEntry(const Word& word) const {
+		const Core::String key = Encode(word);
+		const int64* index = m_Words.Find(key);
+		return index != nullptr ? &m_Entries[*index] : nullptr;
+	}
+
+	const StemEntry* HunspellDictionary::NextEntry(const StemEntry* entry) const {
+		return entry->m_Next >= 0 ? &m_Entries[entry->m_Next] : nullptr;
+	}
+
+	LookupMode ModeOf(bool suggesting, bool caseChanged) {
+		LookupMode mode;
+		mode.m_Suggesting = suggesting;
+		mode.m_CaseChanged = caseChanged;
+		return mode;
+	}
+
+	bool HunspellDictionary::Usable(const StemEntry& entry, const LookupMode& mode) const {
+		return !HasFlag(entry, m_NeedAffix) && UsableAsRoot(entry, mode);
+	}
+
+	bool HunspellDictionary::UsableAsRoot(const StemEntry& entry, const LookupMode& mode) const {
+		if (HasFlag(entry, m_OnlyInCompound) || HasFlag(entry, m_Forbidden)) return false;
+		if (mode.m_Suggesting && HasFlag(entry, m_NoSuggest)) return false;
+		return !(mode.m_CaseChanged && HasFlag(entry, m_KeepCase));
+	}
+
+	// 1 when `word` is right as it is written, 2 when the list forbids it, else 0.
+	int32 HunspellDictionary::FindPlain(const Word& word, const LookupMode& mode) const {
+		const StemEntry* first = FirstEntry(word);
+		for (const StemEntry* entry = first; entry != nullptr; entry = NextEntry(entry))
+			if (HasFlag(*entry, m_Forbidden)) return 2;
+		for (const StemEntry* entry = first; entry != nullptr; entry = NextEntry(entry))
+			if (Usable(*entry, mode)) return 1;
+		return Affixed(word, mode) ? 1 : 0;
+	}
+
+	// A stem `root` with flag `flag`.
+	bool HunspellDictionary::HasRootWith(const Word& root, Flag flag, const LookupMode& mode) const {
+		for (const StemEntry* entry = FirstEntry(root); entry != nullptr; entry = NextEntry(entry))
+			if (HasFlag(*entry, flag) && UsableAsRoot(*entry, mode)) return true;
+		return false;
+	}
+
+	bool HunspellDictionary::Matches(const AffixRule& rule, const Word& root) const {
+		const int64 count = rule.m_Condition.Count();
+		if (count > root.Count()) return false;
+		const int64 offset = rule.m_Prefix ? 0 : root.Count() - count;
+		for (int64 i = 0; i < count; ++i)
+			if (!PartAllows(rule.m_Condition[i], root[offset + i])) return false;
+		return true;
+	}
+
+	bool HunspellDictionary::PartHas(const Word& part, Flag flag) const {
+		for (const StemEntry* entry = FirstEntry(part); entry != nullptr; entry = NextEntry(entry))
+			if (HasFlag(*entry, flag)) return true;
+		return false;
+	}
+
+	bool HunspellDictionary::ByCompoundRule(const Word& word) const {
+		for (const Core::Array<CompoundStep>& rule : m_CompoundRules)
+			if (CompoundFrom(rule, 0, word, 0)) return true;
+		return false;
+	}
+
+	// The rest of `word` from `at` fits the rest of `rule` from `step`.
+	bool HunspellDictionary::CompoundFrom(const Core::Array<CompoundStep>& rule, int64 step, const Word& word, int64 at) const {
+		if (at == word.Count()) {
+			for (int64 s = step; s < rule.Count(); ++s)
+				if (rule[s].m_Times == c_Once) return false;
+			return at > 0;
+		}
+		if (step == rule.Count()) return false;
+		const CompoundStep& here = rule[step];
+		if (here.m_Times != c_Once && CompoundFrom(rule, step + 1, word, at)) return true;
+		const int64 least = m_CompoundMin < 1 ? 1 : m_CompoundMin;
+		for (int64 end = at + least; end <= word.Count(); ++end) {
+			if (!PartHas(Slice(word, at, end), here.m_Flag)) continue;
+			if (CompoundFrom(rule, here.m_Times == c_Any ? step : step + 1, word, end)) return true;
+		}
+		return false;
+	}
+
+	bool HunspellDictionary::Known(const Word& word) const {
+		return FindPlain(word, ModeOf(true, false)) == 1;
+	}
+
+	bool HunspellDictionary::Check(const Word& word) const {
+		if (word.Count() == 0) return true;
+		return CheckConverted(ConvertedBy(m_InputConversions, word));
+	}
+
+	// `word` (ICONV applied) as written, in another case its stem allows, by the compound rules, or in pieces at its break
+	// points.
+	bool HunspellDictionary::CheckConverted(const Word& word) const {
+		const int32 plain = FindPlain(word, ModeOf(false, false));
+		if (plain != 0) return plain == 1;
+		const Casing casing = CasingOf(word);
+		const LookupMode recased = ModeOf(false, true);
+		if ((casing == Casing::Initial || casing == Casing::Upper) && FindPlain(Lowered(word), recased) == 1) return true;
+		if (casing == Casing::Upper && FindPlain(Titled(word), recased) == 1) return true;
+		return ByCompoundRule(word) || ByBreaks(word);
+	}
+}

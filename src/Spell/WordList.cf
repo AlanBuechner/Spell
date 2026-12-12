@@ -1,0 +1,168 @@
+include "Spell/WordList.ch"
+
+namespace Spell
+{
+	const int64 c_StemLeast = 2;          // the letters a stem keeps once an ending is off
+	const int32 c_ListNearest = 200;      // how far (EditCost) a listed word may be to be suggested
+	const int32 c_ListCost = 10;          // after a dictionary's suggestion as near
+	// The letters of each word a name in code runs together: four, so a misspelling is seldom two words ("mesage" is
+	// "mes" and "age").
+	const int64 c_CompoundPartLeast = 4;
+	const int32 c_CompoundPartsMost = 3;
+
+	static Word Apostrophes(const Word& word) {
+		Word plain = word;
+		for (int64 i = 0; i < plain.Count(); ++i)
+			if (plain[i] == 0x2019) plain[i] = '\'';
+		return plain;
+	}
+
+	void WordList::Add(Core::StringView word) {
+		const Core::StringView trimmed = word.Trimmed();
+		if (trimmed.IsEmpty()) return;
+		const Word letters = Apostrophes(Decode(trimmed));
+		const Core::String written = Encode(letters);
+		if (!m_Written.Add(written)) return;
+		m_Upper.Add(Encode(Uppered(letters)));
+		m_Words.Push(letters);
+		// an acronym is written in any case inside names: HTTP in parseHttpRequest, httpServer
+		if (letters.Count() > 1 && CasingOf(letters) == Casing::Upper) m_Written.Add(Encode(Lowered(letters)));
+	}
+
+	void WordList::AddLines(Core::StringView text) {
+		Core::Array<Core::StringView> lines = text.Split('\n');
+		for (Core::StringView line : lines) {
+			const int64 comment = line.IndexOf('#', 0);
+			Add(comment >= 0 ? line.Substring(0, comment) : line);
+		}
+	}
+
+	void WordList::Clear() {
+		m_Written.Clear();
+		m_Upper.Clear();
+		m_Words.Clear();
+	}
+
+	bool WordList::ContainsWritten(const Word& word) const {
+		if (m_Written.Contains(Encode(word))) return true;
+		const Casing casing = CasingOf(word);
+		if ((casing == Casing::Initial || casing == Casing::Upper) && m_Written.Contains(Encode(Lowered(word)))) return true;
+		return casing == Casing::Upper && m_Upper.Contains(Encode(word));
+	}
+
+	// `word` less its last `ending` letters, with `restored` put back ("tokeniz" + "e"), is listed.
+	bool WordList::ContainsStem(const Word& word, int64 ending, const char* restored) const {
+		if (word.Count() - ending < c_StemLeast) return false;
+		Word stem = Slice(word, 0, word.Count() - ending);
+		const bool upper = CasingOf(word) == Casing::Upper;
+		for (const char* p = restored; *p != 0; ++p) stem.Push(upper ? UpperOf((int32)*p) : (int32)*p);
+		return ContainsWritten(stem);
+	}
+
+	static bool EndsWithLetters(const Word& word, const char* ending) {
+		int64 length = 0;
+		while (ending[length] != 0) length += 1;
+		if (word.Count() < length) return false;
+		for (int64 i = 0; i < length; ++i)
+			if (LowerOf(word[word.Count() - length + i]) != ending[i]) return false;
+		return true;
+	}
+
+	// The last two letters are one consonant doubled: "mapped" from "map".
+	static bool DoubledBefore(const Word& word, int64 ending) {
+		const int64 last = word.Count() - ending - 1;
+		if (last < 1) return false;
+		const int32 c = LowerOf(word[last]);
+		return c == LowerOf(word[last - 1]) && c != 'a' && c != 'e' && c != 'i' && c != 'o' && c != 'u';
+	}
+
+	bool WordList::Contains(const Word& given) const {
+		if (m_Words.Count() == 0) return false;
+		const Word word = Apostrophes(given);
+		if (ContainsWritten(word)) return true;
+		if (EndsWithLetters(word, "'s")) return ContainsStem(word, 2, "");
+		if (EndsWithLetters(word, "ies") && ContainsStem(word, 3, "y")) return true;
+		if (EndsWithLetters(word, "es") && ContainsStem(word, 2, "")) return true;
+		if (EndsWithLetters(word, "s") && !EndsWithLetters(word, "ss") && ContainsStem(word, 1, "")) return true;
+		const char*[4] endings = { "ing", "ed", "er", "ers" };
+		for (const char* ending : endings) {
+			if (!EndsWithLetters(word, ending)) continue;
+			int64 length = 0;
+			while (ending[length] != 0) length += 1;
+			if (ContainsStem(word, length, "") || ContainsStem(word, length, "e")) return true;
+			if (DoubledBefore(word, length) && ContainsStem(word, length + 1, "")) return true;
+		}
+		return false;
+	}
+
+	void WordList::Near(const Word& word, int32 most, Core::Array<Suggestion>& found, Core::HashSet<Core::String>& seen) const {
+		const Casing casing = CasingOf(word);
+		for (const Word& listed : m_Words) {
+			const int64 difference = listed.Count() > word.Count() ? listed.Count() - word.Count() : word.Count() - listed.Count();
+			if (difference > 2) continue;
+			const int32 cost = EditCost(word, listed);
+			if (cost > most) continue;
+			const Word written = CasingOf(listed) == Casing::Lower ? Cased(listed, casing) : listed;
+			if (!seen.Add(Encode(written))) continue;
+			found.Push(SuggestionOf(word, written, -c_ListCost, found.Count()));
+		}
+	}
+
+	bool Speller::IsKnown(const Word& word) const {
+		for (const WordList* list : m_Lists)
+			if (list->Contains(word)) return true;
+		for (const HunspellDictionary* dictionary : m_Dictionaries)
+			if (dictionary->Check(word)) return true;
+		return false;
+	}
+
+	bool Speller::IsCompound(const Word& word, int32 parts) const {
+		const int64 n = word.Count();
+		for (int32 c : word)
+			if (!IsLetter(c)) return false;
+		for (int64 at = c_CompoundPartLeast; at + c_CompoundPartLeast <= n; ++at) {
+			if (!IsKnown(Slice(word, 0, at))) continue;
+			const Word rest = Slice(word, at, n);
+			if (IsKnown(rest) || (parts > 2 && IsCompound(rest, parts - 1))) return true;
+		}
+		return false;
+	}
+
+	bool Speller::IsRight(const WordSpan& span) const {
+		return IsKnown(span.m_Word) || (span.m_Code && IsCompound(span.m_Word, c_CompoundPartsMost));
+	}
+
+	Core::Array<WordSpan> Speller::Misspelled(Core::StringView text, TextKind kind) const {
+		Core::Array<WordSpan> wrong;
+		for (const Token& token : FindTokens(text, kind)) {
+			const bool whole = token.m_Whole.m_Word.Count() > 0;
+			if (whole && IsRight(token.m_Whole)) continue;
+			if (token.m_Parts.Count() == 0) {
+				if (whole) wrong.Push(token.m_Whole);
+				continue;
+			}
+			for (const WordSpan& part : token.m_Parts)
+				if (!IsRight(part)) wrong.Push(part);
+		}
+		return wrong;
+	}
+
+	Core::Array<Core::String> Speller::Suggest(const Word& word, int64 most) const {
+		Core::Array<Suggestion> found;
+		Core::HashSet<Core::String> seen;
+		seen.Add(Encode(word));
+		for (const HunspellDictionary* dictionary : m_Dictionaries) {
+			for (const Suggestion& suggestion : dictionary->Suggest(word, most)) {
+				if (!seen.Add(suggestion.m_Text)) continue;
+				Suggestion kept = suggestion;
+				kept.m_Order = (int32)found.Count();
+				found.Push(kept);
+			}
+		}
+		for (const WordList* list : m_Lists) list->Near(word, c_ListNearest, found, seen);
+		RankSuggestions(found, most);
+		Core::Array<Core::String> texts;
+		for (const Suggestion& suggestion : found) texts.Push(suggestion.m_Text);
+		return texts;
+	}
+}

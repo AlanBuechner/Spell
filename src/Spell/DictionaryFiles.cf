@@ -1,0 +1,78 @@
+include "Spell/DictionaryFiles.ch"
+
+namespace Spell
+{
+	static const char* c_DictionaryFolderName = "dictionaries";
+
+	FS::Path DefaultDictionaryFolder() {
+		return Platform::ExecutablePath().Parent() / c_DictionaryFolderName;
+	}
+
+	// A name compared as settings write it: any case, '-' for '_'.
+	static Core::String NameKey(Core::StringView name) {
+		Core::StringBuilder key;
+		for (int64 i = 0; i < name.ByteLength(); ++i) {
+			const int32 c = name.ByteAt(i);
+			if (c == '-') key.AppendByte('_');
+			else key.AppendByte(c >= 'A' && c <= 'Z' ? c + 32 : c);
+		}
+		return key.ToString();
+	}
+
+	static bool BothExist(const Core::String& aff, const Core::String& dic) { return FS::FileExists(aff.CStr()) && FS::FileExists(dic.CStr()); }
+
+	// `entry` of `folder` as a dictionary: false when it is none.
+	static bool DictionaryIn(Core::StringView folder, const FS::DirectoryEntry& entry, InstalledDictionary& found) {
+		const Core::String path = (Core::String(folder) + "/") + entry.name.View();
+		if (entry.kind == FS::EntryKind::Directory) {
+			found.m_Name = Core::String(entry.name.View());
+			found.m_Aff = path + "/index.aff";
+			found.m_Dic = path + "/index.dic";
+			if (BothExist(found.m_Aff, found.m_Dic)) return true;
+			found.m_Aff = ((path + "/") + entry.name.View()) + ".aff";
+			found.m_Dic = ((path + "/") + entry.name.View()) + ".dic";
+			return BothExist(found.m_Aff, found.m_Dic);
+		}
+		const Core::StringView name = entry.name.View();
+		if (!name.EndsWith(Core::StringView(".aff")) || name.ByteLength() <= 4) return false;
+		const Core::StringView stem = name.Substring(0, name.ByteLength() - 4);
+		found.m_Name = Core::String(stem);
+		found.m_Aff = path;
+		found.m_Dic = ((Core::String(folder) + "/") + stem) + ".dic";
+		return FS::FileExists(found.m_Dic.CStr());
+	}
+
+	Core::Array<InstalledDictionary> FindDictionaries(const Core::Array<Core::String>& folders) {
+		Core::Array<InstalledDictionary> installed;
+		Core::HashSet<Core::String> named;
+		for (const Core::String& folder : folders) {
+			if (!FS::IsDirectory(folder.CStr())) continue;
+			FS::Directory listing = FS::Directory(folder.CStr());
+			for (FS::DirectoryEntry& entry : listing) {
+				InstalledDictionary found;
+				if (DictionaryIn(folder.View(), entry, found) && named.Add(NameKey(found.m_Name.View()))) installed.Push(found);
+			}
+		}
+		installed.SortBy([](const InstalledDictionary& a, const InstalledDictionary& b) -> bool { return a.m_Name < b.m_Name; });
+		return installed;
+	}
+
+	const InstalledDictionary* DictionaryNamed(const Core::Array<InstalledDictionary>& installed, Core::StringView name) {
+		const Core::String key = NameKey(name.Trimmed());
+		for (const InstalledDictionary& dictionary : installed)
+			if (NameKey(dictionary.m_Name.View()) == key) return &dictionary;
+		const int64 region = key.View().IndexOf('_', 0);
+		if (region <= 0) return nullptr;
+		const Core::StringView language = key.View().Substring(0, region);
+		for (const InstalledDictionary& dictionary : installed)
+			if (NameKey(dictionary.m_Name.View()) == language) return &dictionary;
+		return nullptr;
+	}
+
+	Core::String NamesOf(const Core::Array<InstalledDictionary>& installed) {
+		if (installed.IsEmpty()) return Core::String("none");
+		Core::Array<Core::String> names;
+		for (const InstalledDictionary& dictionary : installed) names.Push(dictionary.m_Name);
+		return Core::Join(names, ", ");
+	}
+}

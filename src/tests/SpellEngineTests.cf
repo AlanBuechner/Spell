@@ -1,0 +1,369 @@
+// The spell checker's engine (docs/spell.md): a small dictionary of each Hunspell feature it reads, the words a text is cut
+// into, word lists, and SCOWL's English dictionary as the build ships it beside the harness.
+
+include "Spell/WordList.ch"
+include "Spell/DictionaryFiles.ch"
+
+const char* c_StAff = "SET UTF-8\nTRY esianrtolcdugmphbyfvkwz'\nICONV 1\nICONV \xE2\x80\x99 '\nNOSUGGEST !\nFORBIDDENWORD *\nKEEPCASE k\nCOMPOUNDMIN 1\nONLYINCOMPOUND c\nCOMPOUNDRULE 2\nCOMPOUNDRULE n*1t\nCOMPOUNDRULE n*mp\n\nPFX U Y 1\nPFX U 0 un .\n\nPFX A N 1\nPFX A 0 re .\n\nSFX S Y 4\nSFX S y ies [^aeiou]y\nSFX S 0 s [aeiou]y\nSFX S 0 es [sxzh]\nSFX S 0 s [^sxzhy]\n\nSFX D Y 3\nSFX D 0 d e\nSFX D y ied [^aeiou]y\nSFX D 0 ed [^ey]\n\nSFX M Y 1\nSFX M 0 's .\n\nREP 2\nREP f ph\nREP alot a_lot\n";
+
+const char* c_StDic = "17\nhappy/U\ndo/UA\ncook/SDM\ncarry/SD\nbox/S\nParis/M\nNASA\ndamn/!\nwhy/*\nOpenOffice/k\na\nlot\nphone\n1/n1\n2/nm\n1st/p\n1th/tc\n";
+
+static Spell::HunspellDictionary* StSmall() {
+	Spell::HunspellDictionary* dictionary = new Spell::HunspellDictionary();
+	Core::String problem;
+	assert_true(dictionary->Load(Core::StringView(c_StAff), Core::StringView(c_StDic), problem), problem.CStr());
+	return dictionary;
+}
+
+static Spell::HunspellDictionary* StLoaded(const char* aff, const char* dic) {
+	Spell::HunspellDictionary* dictionary = new Spell::HunspellDictionary();
+	Core::String problem;
+	assert_true(dictionary->Load(Core::StringView(aff), Core::StringView(dic), problem), problem.CStr());
+	return dictionary;
+}
+
+static bool StChecks(const Spell::HunspellDictionary* dictionary, const char* word) { return dictionary->Check(Spell::Decode(Core::StringView(word))); }
+
+// Each of `words` (spaces between) is right in `dictionary` as `right` says; the first that is not, else "".
+static Core::String StNotAs(const Spell::HunspellDictionary* dictionary, const char* words, bool right) {
+	for (Core::StringView word : Core::StringView(words).Split(' '))
+		if (dictionary->Check(Spell::Decode(word)) != right) return Core::String(word);
+	return Core::String("");
+}
+
+// The twofold affixes' dictionary: `hope` takes ful and ish, whose own flags take ness; ish and half need another affix.
+const char* c_StTwofoldAff = "NEEDAFFIX X\nSFX S Y 2\nSFX S 0 ful/E .\nSFX S 0 ish/XE .\nSFX E Y 1\nSFX E 0 ness .\nPFX P Y 2\nPFX P 0 pre .\nPFX P 0 half/X .\n";
+const char* c_StTwofoldDic = "2\nhope/SP\nmind/E\n";
+// A circumfix: est comes only with most, which est's own flags allow; FULLSTRIP: went for go.
+const char* c_StCircumfixAff = "CIRCUMFIX Z\nPFX M Y 1\nPFX M 0 most/Z .\nSFX C Y 2\nSFX C 0 er .\nSFX C 0 est/MZ .\nSFX G Y 1\nSFX G go went go\n";
+const char* c_StCircumfixDic = "2\nfast/C\ngo/G\n";
+const char* c_StBreakDic = "5\nfoo\nbar\ne-mail\nfoo-baz/!\nbaz\n";
+
+static Core::String StSuggestions(const Spell::HunspellDictionary* dictionary, const char* word) {
+	Core::Array<Core::String> texts;
+	for (const Spell::Suggestion& suggestion : dictionary->Suggest(Spell::Decode(Core::StringView(word)), 8)) texts.Push(suggestion.m_Text);
+	return Core::Join(texts, ",");
+}
+
+// The words FindTokens and a speller of `known` words find wrong in `text`, as "word@start" joined by commas.
+static Core::String StWrong(const char* text, Spell::TextKind kind, const char* known) {
+	Spell::WordList list;
+	list.AddLines(Core::StringView(known));
+	Spell::Speller speller;
+	speller.m_Lists.Push(&list);
+	Core::Array<Core::String> found;
+	for (const Spell::WordSpan& span : speller.Misspelled(Core::StringView(text), kind)) {
+		Core::StringBuilder entry;
+		Core::Format(&entry, "{0}@{1}", Spell::Encode(span.m_Word), span.m_Start);
+		found.Push(entry.ToString());
+	}
+	return Core::Join(found, ",");
+}
+
+static Spell::HunspellDictionary* s_StEnglish = nullptr;
+
+// SCOWL's en_US from the harness's own dictionaries folder, read once.
+static Spell::HunspellDictionary* StEnglish() {
+	if (s_StEnglish != nullptr) return s_StEnglish;
+	const Core::String folder = Core::String(Spell::DefaultDictionaryFolder().View()) + "/en_US";
+	FS::File aff = FS::File((folder + "/index.aff").CStr(), "rb");
+	FS::File dic = FS::File((folder + "/index.dic").CStr(), "rb");
+	assert_true(aff.IsOpen() && dic.IsOpen(), (folder + " is there (the build copies Common/Spell/dictionaries beside the harness)").CStr());
+	Spell::HunspellDictionary* dictionary = new Spell::HunspellDictionary();
+	Core::String problem;
+	assert_true(dictionary->Load(aff.ReadText().View(), dic.ReadText().View(), problem), problem.CStr());
+	s_StEnglish = dictionary;
+	return dictionary;
+}
+
+static Core::String StFirst(const char* word, int64 most) {
+	Core::Array<Core::String> texts;
+	for (const Spell::Suggestion& suggestion : StEnglish()->Suggest(Spell::Decode(Core::StringView(word)), most)) texts.Push(suggestion.m_Text);
+	return Core::Join(texts, ",");
+}
+
+static bool StStartsWith(const Core::String& list, const char* first) { return list.View().StartsWith(Core::StringView(first)); }
+
+static bool StHas(const Spell::WordList& list, const char* word) { return list.Contains(Spell::Decode(Core::StringView(word))); }
+
+[test("spell.engine")]
+class SpellEngineTests
+{
+	[test("a_stem_and_its_affixes_are_words")]
+	public static void Affixes() {
+		Spell::HunspellDictionary* d = StSmall();
+		assert_true(StChecks(d, "cook") && StChecks(d, "cooks") && StChecks(d, "cooked") && StChecks(d, "cook's"), "suffixes");
+		assert_true(StChecks(d, "carries") && StChecks(d, "carried") && !StChecks(d, "carryed") && !StChecks(d, "carrys"), "a suffix's condition and strip");
+		assert_true(StChecks(d, "boxes") && !StChecks(d, "boxs"), "es after x");
+		assert_true(StChecks(d, "unhappy") && StChecks(d, "redo") && StChecks(d, "undo"), "prefixes");
+		assert_true(!StChecks(d, "unbox") && !StChecks(d, "cooking"), "only the affixes a stem's flags allow");
+	}
+
+	[test("cross_products_need_both_affixes_to_allow_it")]
+	public static void CrossProducts() {
+		Spell::HunspellDictionary* d = StSmall();
+		Core::String problem;
+		Spell::HunspellDictionary* both = new Spell::HunspellDictionary();
+		assert_true(both->Load(Core::StringView("PFX U Y 1\nPFX U 0 un .\nPFX A N 1\nPFX A 0 re .\nSFX S Y 1\nSFX S 0 s .\n"), Core::StringView("2\nlock/US\nload/AS\n"), problem), problem.CStr());
+		assert_true(both->Check(Spell::Decode(Core::StringView("unlocks"))), "both combine");
+		assert_true(!both->Check(Spell::Decode(Core::StringView("reloads"))), "a prefix that does not combine");
+		assert_true(both->Check(Spell::Decode(Core::StringView("reload"))) && both->Check(Spell::Decode(Core::StringView("loads"))), "each alone");
+		assert_true(d->StemCount() == 17, "every line of the word list");
+	}
+
+	[test("case_follows_the_stem")]
+	public static void Casing() {
+		Spell::HunspellDictionary* d = StSmall();
+		assert_true(StChecks(d, "Cook") && StChecks(d, "COOK") && StChecks(d, "COOKED"), "a lower case word in any case");
+		assert_true(StChecks(d, "Paris") && StChecks(d, "PARIS") && StChecks(d, "Paris's") && !StChecks(d, "paris"), "a name keeps its capital");
+		assert_true(StChecks(d, "NASA") && !StChecks(d, "Nasa") && !StChecks(d, "nasa"), "an acronym keeps its capitals");
+		assert_true(StChecks(d, "OpenOffice") && !StChecks(d, "OPENOFFICE"), "KEEPCASE: not in capitals");
+		Spell::HunspellDictionary* units = StLoaded("KEEPCASE k\nPFX U Y 1\nPFX U 0 k .\n", "1\nlm/Uk\n");
+		assert_true(StChecks(units, "klm") && !StChecks(units, "KLM") && !StChecks(units, "Klm"), "nor an affixed form of a KEEPCASE stem");
+		assert_true(!StChecks(d, "cOOK"), "mixed case is not a case a word takes");
+	}
+
+	[test("forbidden_compound_only_and_converted_words")]
+	public static void Flags() {
+		Spell::HunspellDictionary* d = StSmall();
+		assert_true(!StChecks(d, "why") && !StChecks(d, "Why"), "FORBIDDENWORD");
+		assert_true(StChecks(d, "damn"), "NOSUGGEST is a word");
+		assert_true(StSuggestions(d, "damm").View().IndexOf(Core::StringView("damn"), 0) < 0, "but never suggested");
+		assert_true(StChecks(d, "1st") && StChecks(d, "11th") && StChecks(d, "21st") && StChecks(d, "211th"), "COMPOUNDRULE ordinals");
+		assert_true(!StChecks(d, "1th") && !StChecks(d, "21th") && !StChecks(d, "11st"), "and the wrong ones");
+		assert_true(StChecks(d, "cook\xE2\x80\x99s"), "ICONV: a typographic apostrophe");
+	}
+
+	[test("suggestions_by_edits_and_replacements")]
+	public static void Suggestions() {
+		Spell::HunspellDictionary* d = StSmall();
+		assert_true(StStartsWith(StSuggestions(d, "cokk"), "cook"), "a mistyped letter");
+		assert_true(StStartsWith(StSuggestions(d, "ocok"), "cook"), "letters swapped");
+		assert_true(StStartsWith(StSuggestions(d, "fone"), "phone"), "REP f -> ph");
+		assert_true(StStartsWith(StSuggestions(d, "alot"), "a lot"), "REP with a space");
+		assert_true(StStartsWith(StSuggestions(d, "paris"), "Paris"), "a name's capital");
+		assert_true(StStartsWith(StSuggestions(d, "Cokk"), "Cook") && StStartsWith(StSuggestions(d, "COKK"), "COOK"), "in the word's case");
+	}
+
+	[test("a_bad_affix_file_says_where")]
+	public static void Problems() {
+		Spell::HunspellDictionary d;
+		Core::String problem;
+		assert_true(!d.Load(Core::StringView("TRY abc\nSET KOI8-R\n"), Core::StringView("1\nword\n"), problem), "an encoding not read");
+		assert_true(problem.View().IndexOf(Core::StringView("line 2"), 0) >= 0 && problem.View().IndexOf(Core::StringView("KOI8-R"), 0) >= 0, problem.CStr());
+		Spell::HunspellDictionary empty;
+		assert_true(!empty.Load(Core::StringView(""), Core::StringView("0\n"), problem), "no words");
+	}
+
+	[test("latin_1_and_latin_9_dictionaries_read")]
+	public static void Latin() {
+		Spell::HunspellDictionary* d = StLoaded("SET ISO8859-1\nSFX S Y 1\nSFX S 0 s .\n", "2\ncaf\xE9/S\nna\xEFve\n");
+		assert_true(StChecks(d, "caf\xC3\xA9") && StChecks(d, "caf\xC3\xA9s") && StChecks(d, "na\xC3\xAFve"), "its letters as UTF-8");
+		Spell::HunspellDictionary* euro = StLoaded("SET ISO8859-15\n", "1\n\xBDuvre\n");
+		assert_true(StChecks(euro, "\xC5\x93uvre"), "ISO8859-15's \xC5\x93 where ISO8859-1 has \xC2\xBD");
+	}
+
+	[test("twofold_affixes_take_what_an_affix_s_own_flags_allow")]
+	public static void Twofold() {
+		Spell::HunspellDictionary* d = StLoaded(c_StTwofoldAff, c_StTwofoldDic);
+		Core::String wrong = StNotAs(d, "hopeful hopefulness prehopeful prehopefulness mindness", true);
+		assert_true(wrong.IsEmpty(), (Core::String("a second suffix the first's own flags allow, with a prefix too: ") + wrong.View()).CStr());
+		wrong = StNotAs(d, "hopeness mindful hopefulnessness", false);
+		assert_true(wrong.IsEmpty(), (Core::String("not one the stem's or the affix's flags allow: ") + wrong.View()).CStr());
+		wrong = StNotAs(d, "hopeishness halfhopeful halfhopefulness", true);
+		assert_true(wrong.IsEmpty(), (Core::String("NEEDAFFIX on an affix: right with another affix: ") + wrong.View()).CStr());
+		wrong = StNotAs(d, "hopeish halfhope halfhopeish", false);
+		assert_true(wrong.IsEmpty(), (Core::String("and wrong without one, or with one that needs another too: ") + wrong.View()).CStr());
+		assert_true(StSuggestions(d, "hopefullness").View().StartsWith(Core::StringView("hopefulness")), StSuggestions(d, "hopefullness").CStr());
+	}
+
+	[test("circumfixes_come_together_and_fullstrip_takes_the_whole_stem")]
+	public static void Circumfix() {
+		const Core::String fullStrip = Core::String("FULLSTRIP\n") + c_StCircumfixAff;
+		Spell::HunspellDictionary* d = StLoaded(fullStrip.CStr(), c_StCircumfixDic);
+		assert_true(StChecks(d, "faster") && StChecks(d, "mostfastest"), "a circumfix's prefix and suffix together, the suffix's own flags allowing the prefix");
+		assert_true(!StChecks(d, "fastest") && !StChecks(d, "mostfast") && !StChecks(d, "mostfaster"), "not one without the other");
+		assert_true(StChecks(d, "went") && StChecks(d, "go"), "FULLSTRIP: an affix in the whole stem's place");
+		Spell::HunspellDictionary* strict = StLoaded(c_StCircumfixAff, c_StCircumfixDic);
+		assert_true(!StChecks(strict, "went"), "without it, a stem is never wholly stripped");
+	}
+
+	[test("break_points_check_a_word_in_pieces")]
+	public static void Breaks() {
+		Spell::HunspellDictionary* d = StLoaded("BREAK 3\nBREAK -\nBREAK ^-\nBREAK \xE2\x80\x93\nFORBIDDENWORD !\n", c_StBreakDic);
+		Core::String wrong = StNotAs(d, "foo-bar foo\xE2\x80\x93" "bar foo-bar-baz e-mail e-mail-foo -foo foo-bar-foo-bar-foo-bar-foo-bar-foo-bar", true);
+		assert_true(wrong.IsEmpty(), (Core::String("each piece right, a listed word with a break kept whole: ") + wrong.View()).CStr());
+		wrong = StNotAs(d, "foo- fox-bar foo-bax foo-baz foo-bar-foo-bar-foo-bar-foo-bar-foo-bar-foo", false);
+		assert_true(wrong.IsEmpty(), (Core::String("a piece wrong, an end the patterns do not name, a forbidden word, ten breaks: ") + wrong.View()).CStr());
+		Spell::HunspellDictionary* defaults = StLoaded("", c_StBreakDic);
+		assert_true(StChecks(defaults, "foo-bar") && StChecks(defaults, "foo-") && StChecks(defaults, "-foo"), "no BREAK: Hunspell's -, ^- and -$");
+		Spell::HunspellDictionary* none = StLoaded("BREAK 0\n", c_StBreakDic);
+		assert_true(!StChecks(none, "foo-bar") && StChecks(none, "e-mail"), "BREAK 0: none");
+	}
+
+	[test("map_suggests_related_letters")]
+	public static void Map() {
+		Spell::HunspellDictionary* d = StLoaded("MAP 3\nMAP u\xC3\xBA\xC3\xBC\nMAP \xC3\xB6\xC3\xB3o\nMAP \xC3\x9F(ss)\n", "3\nFr\xC3\xBChst\xC3\xBC" "ck\nt\xC3\xBCk\xC3\xB6rf\xC3\xBAr\xC3\xB3\ngro\xC3\x9F\n");
+		assert_true(StSuggestions(d, "Fruhstuck").View().StartsWith(Core::StringView("Fr\xC3\xBChst\xC3\xBC" "ck")), "accents put in, in the word's case");
+		assert_true(StSuggestions(d, "tukorfuro").View().StartsWith(Core::StringView("t\xC3\xBCk\xC3\xB6rf\xC3\xBAr\xC3\xB3")), "four of them");
+		assert_true(StSuggestions(d, "gross").View().StartsWith(Core::StringView("gro\xC3\x9F")), "two letters for one: (ss)");
+	}
+
+	[test("phone_suggests_words_that_sound_alike")]
+	public static void Phone() {
+		const char* rules = "PHONE 11\nPHONE KN^ N\nPHONE K K\nPHONE PH F\nPHONE F F\nPHONE I I\nPHONE Y I\nPHONE C K\nPHONE S S\nPHONE Z S\nPHONE E$ _\nPHONE E E\n";
+		Spell::HunspellDictionary* d = StLoaded(rules, "2\nphysics\nfizz\n");
+		assert_true(StSuggestions(d, "fiziks").View().IndexOf(Core::StringView("physics"), 0) >= 0, StSuggestions(d, "fiziks").CStr());
+		Spell::HunspellDictionary* silent = StLoaded("", "2\nphysics\nfizz\n");
+		assert_true(StSuggestions(silent, "fiziks").View().IndexOf(Core::StringView("physics"), 0) < 0, "too far to find without PHONE");
+		Spell::PhoneTable table;
+		for (Core::StringView line : Core::StringView(rules).Split('\n')) {
+			const Core::Array<Core::StringView> fields = line.Split(' ');
+			if (fields.Count() < 3) continue;
+			if (!table.m_First.Contains(Spell::Decode(fields[1])[0])) table.m_First.Insert(Spell::Decode(fields[1])[0], table.m_Search.Count());
+			table.m_Search.Push(Spell::Decode(fields[1]));
+			table.m_Replace.Push(fields[2] == "_" ? Spell::Word() : Spell::Decode(fields[2]));
+		}
+		const char*[8] codes = { "PHYSICS", "FISIKS", "KNICK", "NIKK", "SKI", "SKI", "FIZZE", "FISS" };
+		for (int32 i = 0; i < 8; i += 2) {
+			const Core::String code = Spell::Encode(Spell::PhoneticCode(table, Spell::Decode(Core::StringView(codes[i]))));
+			assert_true(code == codes[i + 1], (((Core::String(codes[i]) + ": ") + code.View()) + ", not " + codes[i + 1]).CStr());
+		}
+	}
+
+	[test("oconv_writes_suggestions")]
+	public static void OutputConversion() {
+		Spell::HunspellDictionary* d = StLoaded("ICONV 1\nICONV \xE2\x80\x99 '\nOCONV 1\nOCONV ' \xE2\x80\x99\n", "1\nl'homme\n");
+		assert_true(StChecks(d, "l'homme") && StChecks(d, "l\xE2\x80\x99homme"), "either apostrophe is right");
+		assert_true(StSuggestions(d, "l'homne").View().StartsWith(Core::StringView("l\xE2\x80\x99homme")), StSuggestions(d, "l'homne").CStr());
+	}
+
+	[test("edit_costs_rank_likely_mistakes_first")]
+	public static void Costs() {
+		const Spell::Word teh = Spell::Decode(Core::StringView("teh"));
+		const int32 swap = Spell::EditCost(teh, Spell::Decode(Core::StringView("the")));
+		const int32 other = Spell::EditCost(teh, Spell::Decode(Core::StringView("ten")));
+		assert_true(swap < other, "a swap before another letter");
+		const Spell::Word occured = Spell::Decode(Core::StringView("occured"));
+		assert_true(Spell::EditCost(occured, Spell::Decode(Core::StringView("occurred"))) < Spell::EditCost(occured, Spell::Decode(Core::StringView("occluded"))), "a doubled letter");
+		assert_true(Spell::EditCost(Spell::Decode(Core::StringView("Word")), Spell::Decode(Core::StringView("word"))) == 0, "case is no edit");
+	}
+}
+
+[test("spell.words")]
+class SpellWordsTests
+{
+	[test("prose_is_checked_as_a_browser_does")]
+	public static void Prose() {
+		assert_true(StWrong("The qwick brown fox", Spell::TextKind::Prose, "the\nbrown\nfox") == "qwick@4", StWrong("The qwick brown fox", Spell::TextKind::Prose, "the\nbrown\nfox").CStr());
+		assert_true(StWrong("a I x", Spell::TextKind::Prose, "") == "", "single letters pass");
+		assert_true(StWrong("don't", Spell::TextKind::Prose, "") == "don't@0", "an inner apostrophe is part of the word");
+		assert_true(StWrong("'quoted'", Spell::TextKind::Prose, "quoted") == "", "outer apostrophes are not");
+		assert_true(StWrong("MP3 x64 2025", Spell::TextKind::Prose, "") == "", "words with digits pass");
+		assert_true(StWrong("see https://exmaple.com/pathh and me@exmaple.org", Spell::TextKind::Prose, "see\nand\nme") == "", "addresses pass");
+		assert_true(StWrong("caf\xC3\xA9 xyzzy", Spell::TextKind::Prose, "caf\xC3\xA9") == "xyzzy@5", "offsets in UTF-16 units");
+	}
+
+	[test("a_hyphenated_word_is_checked_whole_then_in_pieces")]
+	public static void Hyphens() {
+		const char* known = "week-end\nand\nbar\nco";
+		assert_true(StWrong("week-end and fo-bar co-op", Spell::TextKind::Prose, known) == "fo@13,op@23", StWrong("week-end and fo-bar co-op", Spell::TextKind::Prose, known).CStr());
+		assert_true(StWrong("-bar- and--bar", Spell::TextKind::Prose, known) == "", "a hyphen not between letters joins nothing");
+		assert_true(StWrong("week-end", Spell::TextKind::Code, "week\nend") == "", "code: two names");
+	}
+
+	[test("identifiers_are_checked_in_pieces")]
+	public static void Code() {
+		const char* known = "parse\nhttp\nrequest\nmax\nviews\nserver\nhello\nname";
+		assert_true(StWrong("parseHttpRequest", Spell::TextKind::Code, known) == "", "camelCase, an acronym in pieces");
+		assert_true(StWrong("parseHtpRequest", Spell::TextKind::Code, known) == "Htp@5", "three letters are checked");
+		assert_true(StWrong("isOk", Spell::TextKind::Code, known) == "", "fewer are not");
+		assert_true(StWrong("parseRequset", Spell::TextKind::Code, known) == "Requset@5", StWrong("parseRequset", Spell::TextKind::Code, known).CStr());
+		assert_true(StWrong("m_MaxViews s_MaxVeiws", Spell::TextKind::Code, known) == "Veiws@16", StWrong("m_MaxViews s_MaxVeiws", Spell::TextKind::Code, known).CStr());
+		assert_true(StWrong("HTTPServer IED GPU", Spell::TextKind::Code, known) == "", "acronyms pass");
+		assert_true(StWrong("MAX_SERVER_NAMEE", Spell::TextKind::Code, known) == "NAMEE@11", "a constant's pieces");
+		assert_true(StWrong("\"\\nhello %lld\\tname\"", Spell::TextKind::Code, known) == "", "escapes and formats are no part of a word");
+		assert_true(StWrong("%APPDATA%\\Helo %d%s %Q%", Spell::TextKind::Code, known) == "Helo@10", StWrong("%APPDATA%\\Helo %d%s %Q%", Spell::TextKind::Code, known).CStr());
+		assert_true(StWrong("0xdeadbeef 3rd a3f9e2c1d", Spell::TextKind::Code, known) == "", "numbers and hashes");
+		assert_true(StWrong("C:\\Users\\Helo", Spell::TextKind::Code, "users") == "Helo@9", "a path's names after backslashes");
+		assert_true(StWrong("\"index.aff\" js's", Spell::TextKind::Code, "index") == "", "an extension, a short word's possessive");
+	}
+
+	[test("names_in_code_run_words_together")]
+	public static void Compounds() {
+		const char* known = "task\nboard\nmodel\npicker\nforbidden\nword\nmes\nage\nwell\ncome\nlist";
+		assert_true(StWrong("taskboard modelpicker FORBIDDENWORD Taskboard", Spell::TextKind::Code, known) == "", "known words of four letters or more");
+		assert_true(StWrong("mesage", Spell::TextKind::Code, known) == "mesage@0", "three letters are no part");
+		assert_true(StWrong("taskboard", Spell::TextKind::Prose, known) == "taskboard@0", "prose does not run words together");
+		assert_true(StWrong("taskboardlist modelpickerlistboard", Spell::TextKind::Code, known) == "modelpickerlistboard@14", "three parts at most");
+	}
+
+	[test("markdown_code_is_checked_as_code")]
+	public static void Markdown() {
+		const char* known = "see\nthe\nparse\nrequest\nlink\ntext";
+		assert_true(StWrong("see `parseRequest` and the [link text](https://x.org/wrng)", Spell::TextKind::Markdown, known) == "and@19", "a code span in pieces, a link's target passed over");
+		assert_true(StWrong("```cpp\nparseRequest(teh)\n```\nthe", Spell::TextKind::Markdown, known) == "teh@20", StWrong("```cpp\nparseRequest(teh)\n```\nthe", Spell::TextKind::Markdown, known).CStr());
+		assert_true(StWrong("<span class=\"wrng\">the</span>", Spell::TextKind::Markdown, known) == "", "HTML tags pass");
+		assert_true(StWrong("see file.cf and src/main", Spell::TextKind::Markdown, "see\nand\nfile\nsrc\nmain") == "", "file names and paths in prose are code");
+	}
+
+	[test("listed_words_take_case_and_endings")]
+	public static void Lists() {
+		Spell::WordList list;
+		list.AddLines(Core::StringView("# a comment\nconfig\nGitHub\ntokenize\nmap  # mapped\nHTTP\n"));
+		assert_true(StHas(list, "config") && StHas(list, "Config") && StHas(list, "CONFIG"), "lower case: any case");
+		assert_true(StHas(list, "GitHub") && StHas(list, "GITHUB") && !StHas(list, "github") && !StHas(list, "Github"), "capitals as listed or all capitals");
+		assert_true(StHas(list, "configs") && StHas(list, "tokenized") && StHas(list, "tokenizing") && StHas(list, "mapped") && StHas(list, "GitHub's"), "endings");
+		assert_true(StHas(list, "HTTP") && StHas(list, "Http") && StHas(list, "http"), "an acronym in any case");
+		assert_true(!StHas(list, "configss") && !StHas(list, "comment"), "nothing else");
+		assert_true(list.Count() == 5, "comments are no words");
+	}
+
+	[test("a_whole_word_known_is_not_cut")]
+	public static void WholeFirst() {
+		assert_true(StWrong("McDonald", Spell::TextKind::Prose, "McDonald") == "", "the whole word");
+		assert_true(StWrong("McDonnald", Spell::TextKind::Prose, "donald") == "Donnald@2", "else its pieces");
+	}
+}
+
+[test("spell.english")]
+class SpellEnglishTests
+{
+	[test("the_dictionary_knows_english")]
+	public static void Knows() {
+		Spell::HunspellDictionary* d = StEnglish();
+		const char*[14] right = { "the", "The", "THE", "receive", "received", "receiving", "children's", "unhappiest", "running", "Paris", "don't", "21st", "100th", "naively" };
+		for (const char* word : right) assert_true(StChecks(d, word), word);
+		const char*[7] wrong = { "teh", "recieve", "definately", "seperate", "paris", "21th", "accomodate" };
+		for (const char* word : wrong) assert_true(!StChecks(d, word), word);
+	}
+
+	[test("its_suggestions_put_the_likely_word_first")]
+	public static void Suggests() {
+		const char*[20] pairs = { "teh", "the", "recieve", "receive", "definately", "definitely", "seperate", "separate", "accomodate", "accommodate", "occured", "occurred", "Teh", "The", "TEH", "THE", "reqest", "request", "mesage", "message" };
+		for (int32 i = 0; i < 20; i += 2) {
+			const Core::String got = StFirst(pairs[i], 5);
+			assert_true(StStartsWith(got, pairs[i + 1]), (Core::String(pairs[i]) + ": " + got.View()).CStr());
+		}
+		const Core::String mesage = StFirst("mesage", 4);
+		const int64 split = mesage.View().IndexOf(Core::StringView(" "), 0);
+		assert_true(split < 0 || split > mesage.View().IndexOf(Core::StringView("menage"), 0), (Core::String("a word as near before two words: ") + mesage.View()).CStr());
+		assert_true(StFirst("alot", 5).View().IndexOf(Core::StringView("a lot"), 0) >= 0, StFirst("alot", 5).CStr());
+		assert_true(StFirst("thankyou", 5).View().IndexOf(Core::StringView("thank you"), 0) >= 0, StFirst("thankyou", 5).CStr());
+		assert_true(StFirst("restaraunt", 5).View().IndexOf(Core::StringView("restaurant"), 0) >= 0, StFirst("restaraunt", 5).CStr());
+	}
+
+	[test("the_shipped_software_words_read")]
+	public static void Software() {
+		const Core::String path = Core::String(Spell::DefaultDictionaryFolder().View()) + "/software.txt";
+		FS::File file = FS::File(path.CStr(), "rb");
+		assert_true(file.IsOpen(), path.CStr());
+		Spell::WordList list;
+		list.AddLines(file.ReadText().View());
+		Spell::Speller speller;
+		speller.m_Dictionaries.Push(StEnglish());
+		speller.m_Lists.Push(&list);
+		const Core::Array<Spell::WordSpan> wrong = speller.Misspelled(Core::StringView("constexpr nullptr memcpy GitHub JavaScript the frontend's tooltips are refactored"), Spell::TextKind::Code);
+		assert_true(wrong.Count() == 0, wrong.Count() > 0 ? Spell::Encode(wrong[0].m_Word).CStr() : "");
+	}
+}

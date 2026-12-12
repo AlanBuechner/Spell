@@ -1,0 +1,506 @@
+// A Hunspell dictionary's suggestions (Hunspell.ch): the corrections an edit or two away, the REP table's, MAP's related
+// letters, two words run together, then stems near by n-grams with their affixed forms, and by sound
+// (HunspellPhone.cf); ranked by EditCost.
+
+include "Spell/Hunspell.ch"
+
+namespace Spell
+{
+	const int32 c_Edit = 100;            // an insertion, deletion or other substitution
+	const int32 c_Swap = 75;             // two letters the other way round: "teh"
+	const int32 c_Doubling = 50;         // a letter doubled or undoubled: "ocurrence"
+	const int32 c_Vowel = 85;            // a vowel for a vowel: "definately"
+	const int32 c_Neighbor = 80;         // a key beside the right one
+	const int32 c_ReplacementBonus = 40; // what the REP table lists, a common misspelling
+	const int32 c_SplitPenalty = 60;     // two words for one: less likely than a word as near
+	const int32 c_NgramPenalty = 50;     // found by n-grams, after the edits of the same distance
+	const int32 c_MapCost = 25;          // a letter MAP relates to the one typed: an accent left out ("cafe": "café")
+	const int32 c_MapChangesMost = 4;    // the related letters one suggestion puts in
+	const int64 c_MapTriesMost = 4000;   // the candidates MAP makes at most
+	const int64 c_FarthestMove = 4;      // how far a letter moves or swaps with another
+	const int64 c_Roots = 100;           // the stems kept by n-grams
+	const int64 c_Guesses = 200;         // their affixed forms kept
+	const int64 c_NgramMost = 4;         // n-gram suggestions at most
+	const int64 c_EditsEnough = 3;       // as many edit suggestions as make n-grams unneeded
+
+	const char*[3] c_KeyRows = { "qwertyuiop", "asdfghjkl", "zxcvbnm" };
+
+	struct ScoredStem
+	{
+		public int64 m_Index;
+		public int32 m_Score;
+	}
+
+	struct ScoredForm
+	{
+		public Word m_Form;
+		public int32 m_Score;
+	}
+
+	static bool IsVowel(int32 c) { return c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u' || c == 'y'; }
+
+	// The row and place of `c` on a QWERTY keyboard; false for another letter.
+	static bool KeyOf(int32 c, int32& row, int32& place) {
+		for (int32 r = 0; r < 3; ++r) {
+			const Core::StringView keys = Core::StringView(c_KeyRows[r]);
+			for (int32 p = 0; p < keys.ByteLength(); ++p) {
+				if (keys.ByteAt(p) != c) continue;
+				row = r;
+				place = p;
+				return true;
+			}
+		}
+		return false;
+	}
+
+	// Side by side on a row, or above and below one another as the rows are staggered.
+	static bool KeysNeighbor(int32 a, int32 b) {
+		int32 rowA = 0;
+		int32 placeA = 0;
+		int32 rowB = 0;
+		int32 placeB = 0;
+		if (!KeyOf(a, rowA, placeA) || !KeyOf(b, rowB, placeB)) return false;
+		if (rowA == rowB) return placeA - placeB == 1 || placeB - placeA == 1;
+		if (rowA + 1 == rowB) return placeB == placeA || placeB == placeA - 1;
+		if (rowB + 1 == rowA) return placeA == placeB || placeA == placeB - 1;
+		return false;
+	}
+
+	static int32 SubstitutionCost(int32 a, int32 b) {
+		if (a == b) return 0;
+		if (IsVowel(a) && IsVowel(b)) return c_Vowel;
+		if (KeysNeighbor(a, b)) return c_Neighbor;
+		return c_Edit;
+	}
+
+	static int32 Least(int32 a, int32 b) { return a < b ? a : b; }
+
+	int32 EditCost(const Word& word, const Word& candidate) {
+		const Word a = Lowered(word);
+		const Word b = Lowered(candidate);
+		const int64 n = a.Count();
+		const int64 m = b.Count();
+		const int64 width = m + 1;
+		Core::Array<int32> cost;
+		cost.Resize((n + 1) * width);
+		for (int64 i = 0; i <= n; ++i) cost[i * width] = (int32)i * c_Edit;
+		for (int64 j = 0; j <= m; ++j) cost[j] = (int32)j * c_Edit;
+		for (int64 i = 1; i <= n; ++i) {
+			for (int64 j = 1; j <= m; ++j) {
+				// a letter of `word` left out: cheaper when it doubles the one before it
+				const int32 deletion = i >= 2 && a[i - 1] == a[i - 2] ? c_Doubling : c_Edit;
+				// a letter added: cheaper when it doubles its neighbor
+				const int32 insertion = (j >= 2 && b[j - 1] == b[j - 2]) || (j < m && b[j - 1] == b[j]) ? c_Doubling : c_Edit;
+				int32 best = cost[(i - 1) * width + j] + deletion;
+				best = Least(best, cost[i * width + j - 1] + insertion);
+				best = Least(best, cost[(i - 1) * width + j - 1] + SubstitutionCost(a[i - 1], b[j - 1]));
+				if (i >= 2 && j >= 2 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1]) best = Least(best, cost[(i - 2) * width + j - 2] + c_Swap);
+				cost[i * width + j] = best;
+			}
+		}
+		return cost[n * width + m];
+	}
+
+	int32 NgramScore(int64 n, const Word& a, const Word& b, int32 options) {
+		const int64 lengthA = a.Count();
+		const int64 lengthB = b.Count();
+		if (lengthB == 0) return 0;
+		int32 score = 0;
+		for (int64 j = 1; j <= n; ++j) {
+			int32 count = 0;
+			for (int64 i = 0; i + j <= lengthA; ++i) {
+				bool found = false;
+				for (int64 l = 0; l + j <= lengthB && !found; ++l) {
+					int64 k = 0;
+					while (k < j && a[i + k] == b[l + k]) k += 1;
+					found = k == j;
+				}
+				if (found) count += 1;
+				else if ((options & c_Weighted) != 0) {
+					count -= 1;
+					if (i == 0 || i + j == lengthA) count -= 1;
+				}
+			}
+			score += count;
+			if (count < 2 && (options & c_Weighted) == 0) break;
+		}
+		int64 penalty = 0;
+		if ((options & c_LongerWorse) != 0) penalty = lengthB - lengthA - 2;
+		if ((options & c_AnyMismatch) != 0) penalty = (lengthB > lengthA ? lengthB - lengthA : lengthA - lengthB) - 2;
+		return score - (penalty > 0 ? (int32)penalty : 0);
+	}
+
+	int32 LeftCommon(const Word& a, const Word& b) {
+		int32 common = 0;
+		while (common < a.Count() && common < b.Count() && LowerOf(a[common]) == LowerOf(b[common])) common += 1;
+		return common;
+	}
+
+	int32 CommonSubsequence(const Word& a, const Word& b) {
+		const int64 width = b.Count() + 1;
+		Core::Array<int32> length;
+		length.Resize((a.Count() + 1) * width);
+		for (int64 i = 1; i <= a.Count(); ++i) {
+			for (int64 j = 1; j <= b.Count(); ++j) {
+				if (a[i - 1] == b[j - 1]) length[i * width + j] = length[(i - 1) * width + j - 1] + 1;
+				else {
+					const int32 up = length[(i - 1) * width + j];
+					const int32 left = length[i * width + j - 1];
+					length[i * width + j] = up > left ? up : left;
+				}
+			}
+		}
+		return length[a.Count() * width + b.Count()];
+	}
+
+	Suggestion SuggestionOf(const Word& word, const Word& written, int32 bonus, int64 order) {
+		Suggestion suggestion;
+		suggestion.m_Text = Encode(written);
+		suggestion.m_Cost = EditCost(word, written) - bonus;
+		suggestion.m_Kept = CommonSubsequence(Lowered(word), Lowered(written));
+		suggestion.m_Order = (int32)order;
+		return suggestion;
+	}
+
+	void RankSuggestions(Core::Array<Suggestion>& found, int64 most) {
+		found.SortBy([](const Suggestion& a, const Suggestion& b) -> bool {
+			if (a.m_Cost != b.m_Cost) return a.m_Cost < b.m_Cost;
+			if (a.m_Kept != b.m_Kept) return a.m_Kept > b.m_Kept;
+			return a.m_Order < b.m_Order;
+		});
+		while (found.Count() > most) found.RemoveAt(found.Count() - 1);
+	}
+
+	// --- candidates ------------------------------------------------------------------------------------------------
+
+	// `candidate` (lower case) is a word, as it is, or as a name ("paris": "Paris") or an acronym ("nasa": "NASA").
+	bool HunspellDictionary::Correct(const Word& candidate, Word& written) const {
+		if (Known(candidate)) {
+			written = candidate;
+			return true;
+		}
+		if (CasingOf(candidate) != Casing::Lower) return false;
+		const Word titled = Titled(candidate);
+		if (Known(titled)) {
+			written = titled;
+			return true;
+		}
+		const Word uppered = Uppered(candidate);
+		if (Known(uppered)) {
+			written = uppered;
+			return true;
+		}
+		return false;
+	}
+
+	void HunspellDictionary::Offer(const Word& candidate, int32 bonus, const Word& from, Core::Array<Suggestion>& found, Core::HashSet<Core::String>& seen) const {
+		Word written;
+		if (!Correct(candidate, written)) return;
+		if (!seen.Add(Encode(written))) return;
+		found.Push(SuggestionOf(from, written, bonus, found.Count()));
+	}
+
+	// A candidate of several words ("a lot"): each must be right - `asWritten`, in the case it is in, not as a name.
+	void HunspellDictionary::OfferWords(const Word& candidate, int32 bonus, bool asWritten, const Word& from, Core::Array<Suggestion>& found, Core::HashSet<Core::String>& seen) const {
+		Word written;
+		Word part;
+		for (int64 i = 0; i <= candidate.Count(); ++i) {
+			if (i < candidate.Count() && candidate[i] != ' ') {
+				part.Push(candidate[i]);
+				continue;
+			}
+			Word right = part;
+			if (part.Count() == 0 || (asWritten ? !Known(part) : !Correct(part, right))) return;
+			if (written.Count() > 0) written.Push(' ');
+			written.Append(right);
+			part.Clear();
+		}
+		if (!seen.Add(Encode(written))) return;
+		found.Push(SuggestionOf(from, written, bonus, found.Count()));
+	}
+
+	void HunspellDictionary::ReplacementSuggestions(const Word& word, Core::Array<Suggestion>& found, Core::HashSet<Core::String>& seen) const {
+		for (const Replacement& replacement : m_Replacements) {
+			const int64 length = replacement.m_From.Count();
+			for (int64 at = 0; at + length <= word.Count(); ++at) {
+				if (replacement.m_AtStart && at != 0) break;
+				if (replacement.m_AtEnd && at + length != word.Count()) continue;
+				bool same = true;
+				for (int64 k = 0; k < length && same; ++k) same = word[at + k] == replacement.m_From[k];
+				if (!same) continue;
+				Word candidate = Slice(word, 0, at);
+				candidate.Append(replacement.m_To);
+				candidate.Append(Slice(word, at + length, word.Count()));
+				if (candidate.Contains(' ')) OfferWords(candidate, c_ReplacementBonus, false, word, found, seen);
+				else Offer(candidate, c_ReplacementBonus, word, found, seen);
+			}
+		}
+	}
+
+	void HunspellDictionary::EditSuggestions(const Word& word, Core::Array<Suggestion>& found, Core::HashSet<Core::String>& seen) const {
+		const int64 n = word.Count();
+		// two letters the other way round, side by side or a few apart
+		for (int64 i = 0; i < n; ++i) {
+			for (int64 j = i + 1; j < n && j - i <= c_FarthestMove; ++j) {
+				Word swapped = word;
+				swapped[i] = word[j];
+				swapped[j] = word[i];
+				Offer(swapped, 0, word, found, seen);
+			}
+		}
+		// a letter in the wrong place
+		for (int64 from = 0; from < n; ++from) {
+			for (int64 to = 0; to < n; ++to) {
+				const int64 distance = from > to ? from - to : to - from;
+				if (distance < 2 || distance > c_FarthestMove) continue;
+				Word moved = word;
+				moved.RemoveAt(from);
+				moved.Insert(to, word[from]);
+				Offer(moved, 0, word, found, seen);
+			}
+		}
+		// a letter too many
+		for (int64 i = 0; i < n; ++i) {
+			Word shorter = word;
+			shorter.RemoveAt(i);
+			Offer(shorter, 0, word, found, seen);
+		}
+		// a letter missing, or mistyped
+		for (int32 c : m_Try) {
+			if (IsUpper(c)) continue;
+			for (int64 i = 0; i <= n; ++i) {
+				Word longer = word;
+				longer.Insert(i, c);
+				Offer(longer, 0, word, found, seen);
+			}
+			for (int64 i = 0; i < n; ++i) {
+				if (word[i] == c) continue;
+				Word other = word;
+				other[i] = c;
+				Offer(other, 0, word, found, seen);
+			}
+		}
+		// two letters typed twice over: "vacacation"
+		for (int64 i = 3; i < n; ++i) {
+			if (word[i] != word[i - 2] || word[i - 1] != word[i - 3]) continue;
+			Word once = word;
+			once.RemoveRange(i - 1, i + 1);
+			Offer(once, 0, word, found, seen);
+		}
+		// two words only when no word is an edit away: "thankyou", not "mesage" (message)
+		for (const Suggestion& suggestion : found)
+			if (suggestion.m_Cost <= c_Edit) return;
+		SplitSuggestions(word, found, seen);
+	}
+
+	// Two words run together: "thankyou". A part of one letter only when the list has it in lower case ("a", not "i").
+	void HunspellDictionary::SplitSuggestions(const Word& word, Core::Array<Suggestion>& found, Core::HashSet<Core::String>& seen) const {
+		for (int64 at = 1; at < word.Count(); ++at) {
+			const Word left = Slice(word, 0, at);
+			const Word right = Slice(word, at, word.Count());
+			if ((left.Count() == 1 && !Known(left)) || (right.Count() == 1 && !Known(right))) continue;
+			Word both = left;
+			both.Push(' ');
+			both.Append(right);
+			OfferWords(both, -c_SplitPenalty, true, word, found, seen);
+		}
+	}
+
+	// `stem` with the suffix `rule` on; false when the rule does not fit it.
+	static bool WithSuffix(const AffixRule& rule, const Word& stem, Word& form) {
+		if (!EndsWithWord(stem, rule.m_Strip)) return false;
+		form = Slice(stem, 0, stem.Count() - rule.m_Strip.Count());
+		form.Append(rule.m_Affix);
+		return true;
+	}
+
+	static Word WithPrefix(const AffixRule& rule, const Word& stem) {
+		Word form = rule.m_Affix;
+		form.Append(Slice(stem, rule.m_Strip.Count(), stem.Count()));
+		return form;
+	}
+
+	// Every form `entry` makes: itself (unless it needs an affix), each affix its flags allow that makes a word alone,
+	// their cross products, and a second suffix the first's own flags allow.
+	void HunspellDictionary::FormsOf(const StemEntry& entry, Core::Array<Word>& forms) const {
+		const Word& stem = entry.m_Word;
+		if (Usable(entry, ModeOf(true, false))) forms.Push(stem);
+		Word form;
+		Word twice;
+		for (Flag flag : entry.m_Flags) {
+			const Core::Array<int64>* rules = m_RulesByFlag.Find(flag);
+			if (rules == nullptr) continue;
+			for (int64 index : *rules) {
+				const AffixRule& rule = m_Rules[index];
+				if (!Matches(rule, stem)) continue;
+				if (rule.m_Prefix) {
+					const bool alone = !Continues(rule, m_NeedAffix) && !Continues(rule, m_Circumfix) && !Continues(rule, m_OnlyInCompound);
+					if (alone && StartsWithWord(stem, rule.m_Strip)) forms.Push(WithPrefix(rule, stem));
+					continue;
+				}
+				if (!WithSuffix(rule, stem, form)) continue;
+				if (SuffixApplies(nullptr, rule, 0)) forms.Push(form);
+				for (Flag next : rule.m_Continuation) {
+					const Core::Array<int64>* outers = m_RulesByFlag.Find(next);
+					if (outers == nullptr || !SuffixApplies(nullptr, rule, next)) continue;
+					for (int64 o : *outers) {
+						const AffixRule& outer = m_Rules[o];
+						if (!outer.m_Prefix && Matches(outer, form) && WithSuffix(outer, form, twice)) forms.Push(twice);
+					}
+				}
+				if (rule.m_Cross) CrossedForms(entry, rule, form, forms);
+			}
+		}
+	}
+
+	// `form` (`entry` with `suffix` on) with each prefix that combines with it - one the stem's flags or the suffix's own
+	// allow.
+	void HunspellDictionary::CrossedForms(const StemEntry& entry, const AffixRule& suffix, const Word& form, Core::Array<Word>& forms) const {
+		for (int32 pass = 0; pass < 2; ++pass) {
+			const Core::Array<Flag>* flags = pass == 0 ? &entry.m_Flags : &suffix.m_Continuation;
+			for (Flag flag : *flags) {
+				if (pass == 1 && HasFlag(entry, flag)) continue;
+				const Core::Array<int64>* rules = m_RulesByFlag.Find(flag);
+				if (rules == nullptr) continue;
+				for (int64 index : *rules) {
+					const AffixRule& prefix = m_Rules[index];
+					if (!prefix.m_Prefix || !prefix.m_Cross || Continues(prefix, m_OnlyInCompound) || !SuffixApplies(&prefix, suffix, 0)) continue;
+					if (Matches(prefix, entry.m_Word) && StartsWithWord(form, prefix.m_Strip)) forms.Push(WithPrefix(prefix, form));
+				}
+			}
+		}
+	}
+
+	// Hunspell's n-gram search: the stems most like the word, then the affixed forms of those most like it, above the
+	// likeness the word has to itself with a letter in four masked.
+	void HunspellDictionary::NgramSuggestions(const Word& word, Core::Array<Suggestion>& found, Core::HashSet<Core::String>& seen) const {
+		const Word lower = Lowered(word);
+		const int64 n = lower.Count();
+		if (n < 2) return;
+		const LookupMode suggesting = ModeOf(true, false);
+		Core::Array<ScoredStem> roots;
+		for (int64 i = 0; i < m_Entries.Count(); ++i) {
+			const StemEntry& entry = m_Entries[i];
+			if (!UsableAsRoot(entry, suggesting)) continue;
+			const int32 score = NgramScore(3, lower, m_LowerStems[i], c_LongerWorse) + LeftCommon(lower, m_LowerStems[i]);
+			if (score <= 0) continue;
+			ScoredStem scored;
+			scored.m_Index = i;
+			scored.m_Score = score;
+			roots.Push(scored);
+		}
+		roots.SortBy([](const ScoredStem& a, const ScoredStem& b) -> bool { return a.m_Score > b.m_Score || (a.m_Score == b.m_Score && a.m_Index < b.m_Index); });
+		while (roots.Count() > c_Roots) roots.RemoveAt(roots.Count() - 1);
+		int32 threshold = 0;
+		for (int64 start = 1; start < 4; ++start) {
+			Word masked = lower;
+			for (int64 k = start; k < n; k += 4) masked[k] = '*';
+			threshold += NgramScore(n, lower, masked, c_AnyMismatch);
+		}
+		threshold = threshold / 3 - 1;
+		Core::Array<ScoredForm> guesses;
+		Core::Array<Word> forms;
+		for (const ScoredStem& root : roots) {
+			forms.Clear();
+			FormsOf(m_Entries[root.m_Index], forms);
+			for (const Word& form : forms) {
+				const Word formLower = Lowered(form);
+				const int32 score = NgramScore(n, lower, formLower, c_AnyMismatch) + LeftCommon(lower, formLower);
+				if (score <= threshold) continue;
+				ScoredForm guess;
+				guess.m_Form = form;
+				const int64 difference = n > formLower.Count() ? n - formLower.Count() : formLower.Count() - n;
+				const int32 alike = NgramScore(2, lower, formLower, c_AnyMismatch | c_Weighted) + NgramScore(2, formLower, lower, c_AnyMismatch | c_Weighted);
+				guess.m_Score = 2 * CommonSubsequence(lower, formLower) - (int32)difference + LeftCommon(lower, formLower) + alike;
+				guesses.Push(guess);
+			}
+		}
+		guesses.SortBy([](const ScoredForm& a, const ScoredForm& b) -> bool { return a.m_Score > b.m_Score; });
+		while (guesses.Count() > c_Guesses) guesses.RemoveAt(guesses.Count() - 1);
+		int64 offered = 0;
+		for (const ScoredForm& guess : guesses) {
+			if (offered == c_NgramMost) break;
+			const int64 before = found.Count();
+			Offer(guess.m_Form, -c_NgramPenalty, word, found, seen);
+			if (found.Count() > before) offered += 1;
+		}
+	}
+
+	static bool StartsAt(const Word& word, int64 at, const Word& part) {
+		if (at + part.Count() > word.Count()) return false;
+		for (int64 k = 0; k < part.Count(); ++k)
+			if (word[at + k] != part[k]) return false;
+		return true;
+	}
+
+	static bool HasCapital(const Word& word) {
+		for (int32 c : word)
+			if (IsUpper(c)) return true;
+		return false;
+	}
+
+	// MAP's related letters for those typed, at most four put in: "Fruhstuck" -> "Frühstück", "gross" -> "groß".
+	void HunspellDictionary::MapSuggestions(const Word& word, Core::Array<Suggestion>& found, Core::HashSet<Core::String>& seen) const {
+		if (m_Maps.Count() == 0) return;
+		Word candidate;
+		int64 tries = 0;
+		MapFrom(word, 0, candidate, 0, tries, found, seen);
+	}
+
+	// The candidates of `word` from `at` on, `candidate` holding what comes before with `changes` related letters put in.
+	// A related letter in the other case is no candidate: case is suggested apart.
+	void HunspellDictionary::MapFrom(const Word& word, int64 at, Word& candidate, int32 changes, int64& tries, Core::Array<Suggestion>& found, Core::HashSet<Core::String>& seen) const {
+		if (tries >= c_MapTriesMost) return;
+		if (at == word.Count()) {
+			tries += 1;
+			if (changes > 0) Offer(candidate, EditCost(word, candidate) - changes * c_MapCost, word, found, seen);
+			return;
+		}
+		const int64 kept = candidate.Count();
+		candidate.Push(word[at]);
+		MapFrom(word, at + 1, candidate, changes, tries, found, seen);
+		candidate.RemoveRange(kept, candidate.Count());
+		if (changes == c_MapChangesMost) return;
+		for (const Core::Array<Word>& group : m_Maps) {
+			for (const Word& typed : group) {
+				if (!StartsAt(word, at, typed)) continue;
+				for (const Word& related : group) {
+					if (SameWord(related, typed) || HasCapital(related) != HasCapital(typed)) continue;
+					candidate.Append(related);
+					MapFrom(word, at + typed.Count(), candidate, changes + 1, tries, found, seen);
+					candidate.RemoveRange(kept, candidate.Count());
+				}
+			}
+		}
+	}
+
+	Core::Array<Suggestion> HunspellDictionary::Suggest(const Word& word, int64 most) const {
+		Core::Array<Suggestion> found;
+		Core::HashSet<Core::String> seen;
+		const Word converted = ConvertedBy(m_InputConversions, word);
+		seen.Add(Encode(converted));
+		const Casing casing = CasingOf(converted);
+		const Word base = casing == Casing::Lower ? converted : Lowered(converted);
+		if (casing != Casing::Lower) seen.Add(Encode(base));
+		// written in another case only: "english" -> "English"; the case the word has goes back on below
+		if (casing == Casing::Lower || casing == Casing::Mixed) Offer(Lowered(converted), c_Edit, converted, found, seen);
+		ReplacementSuggestions(base, found, seen);
+		MapSuggestions(base, found, seen);
+		EditSuggestions(base, found, seen);
+		if (found.Count() < c_EditsEnough) {
+			NgramSuggestions(base, found, seen);
+			PhoneticSuggestions(base, found, seen);
+		}
+		RankSuggestions(found, most);
+		Core::Array<Suggestion> written;
+		Core::HashSet<Core::String> texts;
+		for (const Suggestion& suggestion : found) {
+			Suggestion output = suggestion;
+			Word letters = Decode(suggestion.m_Text.View());
+			if (casing == Casing::Initial || casing == Casing::Upper) letters = Cased(letters, casing);
+			output.m_Text = Encode(ConvertedBy(m_OutputConversions, letters));
+			if (texts.Add(output.m_Text)) written.Push(output);
+		}
+		return written;
+	}
+}

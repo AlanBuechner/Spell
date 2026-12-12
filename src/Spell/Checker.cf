@@ -1,0 +1,115 @@
+include "Spell/Checker.ch"
+
+namespace Spell
+{
+	static bool ReadWholeFile(Core::StringView path, Core::String& text, Core::String& error) {
+		const Core::String file = Core::String(path);
+		FS::File opened = FS::File(file.CStr(), "rb");
+		if (!opened.IsOpen()) {
+			error = Core::String("cannot read ") + path;
+			return false;
+		}
+		text = opened.ReadText();
+		return true;
+	}
+
+	static bool HasLetter(const Word& word) {
+		for (int32 c : word)
+			if (IsLetter(c)) return true;
+		return false;
+	}
+
+	public void Checker::Init() {
+		m_Words = new WordList();
+		m_User = new WordList();
+		m_Ignored = new WordList();
+		m_Speller.m_Lists.Push(m_Words);
+		m_Speller.m_Lists.Push(m_User);
+	}
+
+	public bool Checker::LoadDictionary(Core::StringView folder, Core::StringView name, Core::String& error) {
+		Core::Array<Core::String> folders;
+		folders.Push(Core::String(folder));
+		const Core::Array<InstalledDictionary> installed = FindDictionaries(folders);
+		const InstalledDictionary* found = DictionaryNamed(installed, name);
+		if (found == nullptr) {
+			error = ((Core::String("no dictionary named ") + name) + " in " + folder) + " (it holds: " + NamesOf(installed).View() + ")";
+			return false;
+		}
+		if (m_Names.Contains(found->m_Name)) return true;
+		Core::String aff;
+		Core::String dic;
+		if (!ReadWholeFile(found->m_Aff.View(), aff, error) || !ReadWholeFile(found->m_Dic.View(), dic, error)) return false;
+		HunspellDictionary* dictionary = new HunspellDictionary();
+		Core::String problem;
+		if (!dictionary->Load(aff.View(), dic.View(), problem)) {
+			error = ((Core::String("the dictionary ") + found->m_Name.View()) + " cannot be used: ") + problem.View();
+			return false;
+		}
+		m_Speller.m_Dictionaries.Push(dictionary);
+		m_Names.Push(found->m_Name);
+		return true;
+	}
+
+	public bool Checker::LoadDictionaries(Core::StringView folder, const Core::Array<Core::String>& names, Core::String& error) {
+		Core::Array<Core::String> problems;
+		for (const Core::String& name : names) {
+			Core::String problem;
+			if (!LoadDictionary(folder, name.View(), problem)) problems.Push(problem);
+		}
+		if (problems.IsEmpty()) return true;
+		error = Core::Join(problems, "; ");
+		return false;
+	}
+
+	public bool Checker::LoadWordFile(Core::StringView path, Core::String& error) {
+		Core::String text;
+		if (!ReadWholeFile(path, text, error)) return false;
+		m_Words->AddLines(text.View());
+		return true;
+	}
+
+	public bool Checker::LoadSoftwareWords(Core::StringView folder, Core::String& error) {
+		return LoadWordFile((FS::Path(folder) / c_SoftwareWordsFile).View(), error);
+	}
+
+	public void Checker::AddWords(Core::StringView lines) {
+		m_Words->AddLines(lines);
+	}
+
+	public void Checker::SetUserWords(const Core::Array<Core::String>& words) {
+		m_User->Clear();
+		for (const Core::String& word : words) m_User->Add(word.View());
+	}
+
+	public void Checker::Ignore(Core::StringView word) {
+		m_Ignored->Add(word);
+	}
+
+	public void Checker::ClearIgnored() {
+		m_Ignored->Clear();
+	}
+
+	public bool Checker::IsCorrect(Core::StringView word) const {
+		const Word letters = Decode(word.Trimmed());
+		if (!HasLetter(letters)) return true;
+		return m_Speller.IsKnown(letters) || m_Ignored->Contains(letters);
+	}
+
+	public Core::Array<Core::String> Checker::Suggest(Core::StringView word, int64 most) const {
+		return m_Speller.Suggest(Decode(word.Trimmed()), most);
+	}
+
+	public Core::Array<Finding> Checker::Findings(Core::StringView text, TextKind kind) const {
+		Core::Array<Finding> found;
+		for (const WordSpan& span : m_Speller.Misspelled(text, kind)) {
+			if (m_Ignored->Contains(span.m_Word)) continue;
+			Finding finding;
+			finding.m_Word = Core::String(text.Substring(span.m_ByteStart, span.m_ByteEnd - span.m_ByteStart));
+			finding.m_Start = span.m_ByteStart;
+			finding.m_End = span.m_ByteEnd;
+			found.Push(finding);
+		}
+		return found;
+	}
+}

@@ -1,0 +1,120 @@
+// The dictionaries a folder holds (docs/spell.md "Dictionaries"): the names found, several checking at once, and the English
+// of Britain, Canada and Australia the build ships.
+
+include "Spell/DictionaryFiles.ch"
+include "Spell/WordList.ch"
+
+static void SdWrite(const Core::String& path, const char* text) {
+	FS::File file = FS::File(path.CStr(), "wb");
+	assert_true(file.IsOpen(), path.CStr());
+	file.Write(text, Core::StringView(text).ByteLength());
+}
+
+static Spell::HunspellDictionary* SdInstalled(const char* name) {
+	const Core::String folder = Core::String(Spell::DefaultDictionaryFolder().View()) + "/" + name;
+	FS::File aff = FS::File((folder + "/index.aff").CStr(), "rb");
+	FS::File dic = FS::File((folder + "/index.dic").CStr(), "rb");
+	assert_true(aff.IsOpen() && dic.IsOpen(), (folder + " is there (the build copies Common/Spell/dictionaries beside the harness)").CStr());
+	Spell::HunspellDictionary* dictionary = new Spell::HunspellDictionary();
+	Core::String problem;
+	assert_true(dictionary->Load(aff.ReadText().View(), dic.ReadText().View(), problem), problem.CStr());
+	return dictionary;
+}
+
+static bool SdChecks(const Spell::HunspellDictionary* dictionary, const char* word) { return dictionary->Check(Spell::Decode(Core::StringView(word))); }
+
+static Core::Array<Spell::InstalledDictionary> SdSome(const char* names) {
+	Core::Array<Spell::InstalledDictionary> installed;
+	for (Core::StringView name : Core::StringView(names).Split(',')) {
+		Spell::InstalledDictionary dictionary;
+		dictionary.m_Name = Core::String(name);
+		installed.Push(dictionary);
+	}
+	return installed;
+}
+
+static Core::String SdFound(const Core::Array<Spell::InstalledDictionary>& installed, const char* name) {
+	const Spell::InstalledDictionary* found = Spell::DictionaryNamed(installed, Core::StringView(name));
+	return found != nullptr ? found->m_Name : Core::String("-");
+}
+
+[test("spell.dictionaries")]
+class SpellDictionaryTests
+{
+	[test("a_name_finds_its_dictionary")]
+	public static void Named() {
+		const Core::Array<Spell::InstalledDictionary> installed = SdSome("en_GB,en_US,fr,pt_BR");
+		assert_true(SdFound(installed, "en_GB") == "en_GB" && SdFound(installed, "en-gb") == "en_GB" && SdFound(installed, " EN_us ") == "en_US", "any case, '-' for '_'");
+		assert_true(SdFound(installed, "fr_FR") == "fr" && SdFound(installed, "fr-CA") == "fr", "the language alone");
+		assert_true(SdFound(installed, "pt") == "-" && SdFound(installed, "en") == "-" && SdFound(installed, "de_DE") == "-", "nothing else");
+		assert_true(Spell::NamesOf(installed) == "en_GB, en_US, fr, pt_BR", Spell::NamesOf(installed).CStr());
+		assert_true(Spell::NamesOf(Core::Array<Spell::InstalledDictionary>()) == "none", "none installed");
+	}
+
+	[test("the_folders_hold_dictionaries")]
+	public static void Folders() {
+		Core::StringBuilder root;
+		Core::Format(&root, "{0}/toolsuite-spell-dictionaries-{1}", FS::TempDirectory().View(), clock_now_ns());
+		const Core::String own = root.ToString() + "/own";
+		const Core::String install = root.ToString() + "/install";
+		assert_true(FS::MakeDirectories((own + "/zz").CStr()) && FS::MakeDirectories((install + "/zz").CStr()), root.ToString().CStr());
+		FS::MakeDirectories((install + "/en_US").CStr());
+		FS::MakeDirectories((install + "/broken").CStr());
+		SdWrite(own + "/xx_YY.aff", "SET UTF-8\n");
+		SdWrite(own + "/xx_YY.dic", "1\nword\n");
+		SdWrite(own + "/lonely.aff", "SET UTF-8\n");
+		SdWrite(own + "/zz/zz.aff", "SET UTF-8\n");
+		SdWrite(own + "/zz/zz.dic", "1\nword\n");
+		SdWrite(install + "/zz/index.aff", "SET UTF-8\n");
+		SdWrite(install + "/zz/index.dic", "1\nword\n");
+		SdWrite(install + "/en_US/index.aff", "SET UTF-8\n");
+		SdWrite(install + "/en_US/index.dic", "1\nword\n");
+		Core::Array<Core::String> folders;
+		folders.Push(own);
+		folders.Push(install);
+		folders.Push(root.ToString() + "/missing");
+		const Core::Array<Spell::InstalledDictionary> found = Spell::FindDictionaries(folders);
+		FS::RemoveAll(root.ToString().CStr());
+		assert_true(Spell::NamesOf(found) == "en_US, xx_YY, zz", Spell::NamesOf(found).CStr());
+		assert_true(found[1].m_Aff.View().EndsWith(Core::StringView("own/xx_YY.aff")) && found[1].m_Dic.View().EndsWith(Core::StringView("own/xx_YY.dic")), "two files of a name");
+		assert_true(found[2].m_Aff.View().EndsWith(Core::StringView("own/zz/zz.aff")), "the first folder's before the second's");
+		assert_true(found[0].m_Dic.View().EndsWith(Core::StringView("install/en_US/index.dic")), "a folder of index files");
+	}
+
+	[test("the_default_folder_is_beside_the_program_and_holds_the_shipped_dictionaries")]
+	public static void Shipped() {
+		Core::Array<Core::String> folders;
+		folders.Push(Core::String(Spell::DefaultDictionaryFolder().View()));
+		const Core::Array<Spell::InstalledDictionary> found = Spell::FindDictionaries(folders);
+		assert_true(Spell::NamesOf(found) == "en_AU, en_CA, en_GB, en_US", Spell::NamesOf(found).CStr());
+		assert_true(Spell::DefaultDictionaryFolder().Parent() == Platform::ExecutablePath().Parent(), "beside the executable");
+	}
+
+	[test("several_dictionaries_check_and_suggest_together")]
+	public static void Several() {
+		Spell::HunspellDictionary* american = new Spell::HunspellDictionary();
+		Spell::HunspellDictionary* british = new Spell::HunspellDictionary();
+		Core::String problem;
+		assert_true(american->Load(Core::StringView("TRY ourcl\nSFX S Y 1\nSFX S 0 s .\n"), Core::StringView("2\ncolor/S\ncenter/S\n"), problem), problem.CStr());
+		assert_true(british->Load(Core::StringView("TRY ourcl\nSFX S Y 1\nSFX S 0 s .\n"), Core::StringView("2\ncolour/S\ncentre/S\n"), problem), problem.CStr());
+		Spell::Speller speller;
+		speller.m_Dictionaries.Push(american);
+		speller.m_Dictionaries.Push(british);
+		assert_true(speller.IsKnown(Spell::Decode(Core::StringView("colors"))) && speller.IsKnown(Spell::Decode(Core::StringView("colours"))), "a word either knows");
+		assert_true(!speller.IsKnown(Spell::Decode(Core::StringView("colr"))), "and no other");
+		const Core::String suggested = Core::Join(speller.Suggest(Spell::Decode(Core::StringView("colr")), 8), ",");
+		assert_true(suggested.View().IndexOf(Core::StringView("color"), 0) >= 0 && suggested.View().IndexOf(Core::StringView("colour"), 0) >= 0, suggested.CStr());
+	}
+}
+
+[test("spell.languages")]
+class SpellLanguageTests
+{
+	[test("english_of_britain_canada_and_australia")]
+	public static void English() {
+		Spell::HunspellDictionary* british = SdInstalled("en_GB");
+		assert_true(SdChecks(british, "colour") && SdChecks(british, "colours") && SdChecks(british, "centre") && SdChecks(british, "organise"), "British spellings");
+		assert_true(!SdChecks(SdInstalled("en_US"), "colour"), "not American ones");
+		assert_true(SdChecks(SdInstalled("en_CA"), "colour") && SdChecks(SdInstalled("en_AU"), "colour"), "Canadian and Australian");
+	}
+}

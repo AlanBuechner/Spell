@@ -1,0 +1,210 @@
+// Spell::Checker (docs/spell.md "Checker"): dictionaries loaded from a folder, several at once, word lists, the findings of
+// a text as byte ranges. The English comes from the harness's own dictionaries folder.
+
+include "Spell/Checker.ch"
+
+static const char* c_CtTinyAff = "SET UTF-8\nTRY ourcl\nSFX S Y 1\nSFX S 0 s .\n";
+
+static void CtWrite(const Core::String& path, const char* text) {
+	FS::File file = FS::File(path.CStr(), "wb");
+	assert_true(file.IsOpen(), path.CStr());
+	file.Write(text, Core::StringView(text).ByteLength());
+}
+
+// A folder of two small dictionaries, as installed: colo(u)r and centre/center, each in a folder of its own.
+static Core::String CtMakeFolder() {
+	Core::StringBuilder root;
+	Core::Format(&root, "{0}/toolsuite-spell-checker-{1}", FS::TempDirectory().View(), clock_now_ns());
+	const Core::String folder = root.ToString();
+	assert_true(FS::MakeDirectories((folder + "/aa_US").CStr()) && FS::MakeDirectories((folder + "/bb_GB").CStr()), folder.CStr());
+	CtWrite(folder + "/aa_US/index.aff", c_CtTinyAff);
+	CtWrite(folder + "/aa_US/index.dic", "2\ncolor/S\ncenter/S\n");
+	CtWrite(folder + "/bb_GB/index.aff", c_CtTinyAff);
+	CtWrite(folder + "/bb_GB/index.dic", "2\ncolour/S\ncentre/S\n");
+	return folder;
+}
+
+static Core::String CtShipped() { return Core::String(Spell::DefaultDictionaryFolder().View()); }
+
+// A checker with en_US and the software words, as an app would make it.
+static Spell::Checker CtEnglish() {
+	Spell::Checker checker;
+	Core::String error;
+	assert_true(checker.LoadDictionary(CtShipped().View(), Core::StringView("en_US"), error), error.CStr());
+	assert_true(checker.LoadSoftwareWords(CtShipped().View(), error), error.CStr());
+	return checker;
+}
+
+// "word@start-end" of each finding, joined by commas.
+static Core::String CtFound(const Spell::Checker& checker, const char* text, Spell::TextKind kind) {
+	Core::Array<Core::String> found;
+	for (const Spell::Finding& finding : checker.Findings(Core::StringView(text), kind)) {
+		Core::StringBuilder entry;
+		Core::Format(&entry, "{0}@{1}-{2}", finding.m_Word, finding.m_Start, finding.m_End);
+		found.Push(entry.ToString());
+	}
+	return Core::Join(found, ",");
+}
+
+static Core::Array<Core::String> CtNames(const char* names) {
+	Core::Array<Core::String> list;
+	for (Core::StringView name : Core::StringView(names).Split(',')) list.Push(Core::String(name));
+	return list;
+}
+
+[test("spell.checker")]
+class SpellCheckerTests
+{
+	[test("a_word_any_dictionary_knows_is_right")]
+	public static void TwoDictionaries() {
+		const Core::String folder = CtMakeFolder();
+		Spell::Checker checker;
+		Core::String error;
+		assert_true(checker.LoadDictionaries(folder.View(), CtNames("aa_US,bb_GB"), error), error.CStr());
+		assert_eq(2, checker.DictionaryCount(), "both are loaded");
+		assert_true(checker.IsCorrect(Core::StringView("colors")) && checker.IsCorrect(Core::StringView("colours")), "a word either knows, with its suffix");
+		assert_true(checker.IsCorrect(Core::StringView("centre")) && checker.IsCorrect(Core::StringView("Center")), "and in the other's, in any case the stem allows");
+		assert_true(!checker.IsCorrect(Core::StringView("colr")), "and no other");
+		const Core::String suggested = Core::Join(checker.Suggest(Core::StringView("colr"), 8), ",");
+		assert_true(suggested.View().IndexOf(Core::StringView("color"), 0) >= 0 && suggested.View().IndexOf(Core::StringView("colour"), 0) >= 0, suggested.CStr());
+		FS::RemoveAll(folder.CStr());
+	}
+
+	[test("a_dictionary_is_found_by_a_name_as_written_and_loaded_once")]
+	public static void Names() {
+		const Core::String folder = CtMakeFolder();
+		Spell::Checker checker;
+		Core::String error;
+		assert_true(checker.LoadDictionary(folder.View(), Core::StringView("BB-gb"), error), error.CStr());
+		assert_true(checker.LoadDictionary(folder.View(), Core::StringView("bb_GB"), error), error.CStr());
+		assert_eq(1, checker.DictionaryCount(), "the same dictionary twice is one");
+		assert_se("bb_GB", checker.DictionaryNames()[0].CStr(), "named as installed");
+		FS::RemoveAll(folder.CStr());
+	}
+
+	[test("what_cannot_be_loaded_is_said_and_the_rest_stays")]
+	public static void Failures() {
+		const Core::String folder = CtMakeFolder();
+		CtWrite(folder + "/cc_XX.aff", "SET KOI8-R\n");
+		CtWrite(folder + "/cc_XX.dic", "1\nword\n");
+		Spell::Checker checker;
+		Core::String error;
+		assert_true(!checker.LoadDictionary(folder.View(), Core::StringView("zz_ZZ"), error), "no such dictionary");
+		assert_true(error.View().IndexOf(Core::StringView("zz_ZZ"), 0) >= 0 && error.View().IndexOf(Core::StringView("aa_US, bb_GB, cc_XX"), 0) >= 0, error.CStr());
+		assert_true(!checker.LoadDictionary(folder.View(), Core::StringView("cc_XX"), error), "an encoding not read");
+		assert_true(error.View().IndexOf(Core::StringView("cc_XX"), 0) >= 0 && error.View().IndexOf(Core::StringView("KOI8-R"), 0) >= 0, error.CStr());
+		assert_true(!checker.LoadDictionaries(folder.View(), CtNames("aa_US,zz_ZZ,cc_XX"), error), "one good, two not");
+		assert_eq(1, checker.DictionaryCount(), "the good one stays");
+		assert_true(error.View().IndexOf(Core::StringView("zz_ZZ"), 0) >= 0 && error.View().IndexOf(Core::StringView("cc_XX"), 0) >= 0, error.CStr());
+		assert_true(!checker.LoadDictionary((folder + "/missing").View(), Core::StringView("en_US"), error), "no folder");
+		assert_true(!checker.LoadWordFile(Core::StringView("missing-words.txt"), error) && error.View().IndexOf(Core::StringView("missing-words.txt"), 0) >= 0, error.CStr());
+		FS::RemoveAll(folder.CStr());
+	}
+
+	[test("english_is_loaded_from_the_harness_folder")]
+	public static void English() {
+		Spell::Checker checker = CtEnglish();
+		const char*[8] right = { "the", "The", "receive", "children's", "Paris", "don't", "21st", "naively" };
+		for (const char* word : right) assert_true(checker.IsCorrect(Core::StringView(word)), word);
+		const char*[5] wrong = { "teh", "recieve", "definately", "paris", "21th" };
+		for (const char* word : wrong) assert_true(!checker.IsCorrect(Core::StringView(word)), word);
+		assert_true(checker.IsCorrect(Core::StringView(" 2025 ")) && checker.IsCorrect(Core::StringView("")), "no letters, nothing to check");
+		const Core::Array<Core::String> suggested = checker.Suggest(Core::StringView("recieve"), 5);
+		assert_true(!suggested.IsEmpty() && suggested[0] == "receive", suggested.IsEmpty() ? "none" : suggested[0].CStr());
+	}
+
+	[test("the_four_english_dictionaries_load_together")]
+	public static void AllEnglish() {
+		Spell::Checker checker;
+		Core::String error;
+		assert_true(checker.LoadDictionaries(CtShipped().View(), CtNames("en_US,en_GB,en_CA,en_AU"), error), error.CStr());
+		assert_eq(4, checker.DictionaryCount(), "four");
+		assert_true(checker.IsCorrect(Core::StringView("color")) && checker.IsCorrect(Core::StringView("colour")) && checker.IsCorrect(Core::StringView("organise")), "each one's spellings");
+		assert_true(!checker.IsCorrect(Core::StringView("colr")), "and not a mistake");
+	}
+
+	[test("prose_findings_are_byte_ranges_of_the_text")]
+	public static void Prose() {
+		Spell::Checker checker = CtEnglish();
+		assert_se("qwick@4-9", CtFound(checker, "The qwick brown fox", Spell::TextKind::Prose).CStr(), "a word and where it is");
+		assert_se("", CtFound(checker, "The quick brown fox jumps over the lazy dog.", Spell::TextKind::Prose).CStr(), "a right text has none");
+		checker.AddWords(Core::StringView("caf\xC3\xA9"));
+		assert_se("xyzzy@6-11", CtFound(checker, "caf\xC3\xA9 xyzzy", Spell::TextKind::Prose).CStr(), "bytes, not UTF-16 units: the accent takes two");
+		assert_se("", CtFound(checker, "see https://exmaple.com/pathh or me@exmaple.org", Spell::TextKind::Prose).CStr(), "addresses pass");
+		assert_se("teh@0-3,wrng@8-12", CtFound(checker, "teh and wrng", Spell::TextKind::Prose).CStr(), "in the order of the text");
+		const Core::String emoji = Core::String("\xF0\x9F\x98\x80 ") + "seperate";
+		Core::Array<Spell::Finding> found = checker.Findings(emoji.View(), Spell::TextKind::Prose);
+		assert_true(found.Count() == 1 && found[0].m_Start == 5 && found[0].m_End == 13 && found[0].m_Word == "seperate", "after a four-byte character");
+	}
+
+	[test("code_findings_are_the_pieces_of_names")]
+	public static void Code() {
+		Spell::Checker checker = CtEnglish();
+		assert_se("Reqest@9-15", CtFound(checker, "parseHttpReqest(m_value);", Spell::TextKind::Code).CStr(), "a piece of a camelCase name");
+		assert_se("", CtFound(checker, "m_MaxViews HTTPServer \"\\n%lld\" 0xdeadbeef", Spell::TextKind::Code).CStr(), "names, acronyms, escapes, formats and numbers pass");
+		assert_se("", CtFound(checker, "taskboard", Spell::TextKind::Code).CStr(), "words run together in a name");
+		assert_se("taskboard@0-9", CtFound(checker, "taskboard", Spell::TextKind::Prose).CStr(), "but not in prose");
+	}
+
+	[test("markdown_findings_check_code_spans_and_skip_targets")]
+	public static void Markdown() {
+		Spell::Checker checker = CtEnglish();
+		const char* text = "see `parseRequst` and [the link](https://x.org/wrng) teh\n```\nfoo(sloppyy);\n```\n<span class=\"wrngg\">fine</span>";
+		Core::Array<Core::String> words;
+		for (const Spell::Finding& finding : checker.Findings(Core::StringView(text), Spell::TextKind::Markdown)) {
+			assert_true(Core::StringView(text).Substring(finding.m_Start, finding.m_End - finding.m_Start) == finding.m_Word.View(), "the range is the word");
+			words.Push(finding.m_Word);
+		}
+		assert_se("Requst,teh,sloppyy", Core::Join(words, ",").CStr(), "a code span's pieces, prose, a fenced block's code; no link target, no HTML");
+	}
+
+	[test("software_words_and_added_words_are_right")]
+	public static void Lists() {
+		Spell::Checker checker;
+		Core::String error;
+		assert_true(checker.LoadDictionary(CtShipped().View(), Core::StringView("en_US"), error), error.CStr());
+		assert_true(!checker.IsCorrect(Core::StringView("nullptr")) && !checker.IsCorrect(Core::StringView("Zentrix")), "not in English");
+		assert_true(checker.LoadSoftwareWords(CtShipped().View(), error), error.CStr());
+		assert_true(checker.IsCorrect(Core::StringView("nullptr")) && checker.IsCorrect(Core::StringView("GitHub")), "software words");
+		checker.AddWords(Core::StringView("# a language's keywords\nzentrix\n"));
+		assert_true(checker.IsCorrect(Core::StringView("Zentrix")) && checker.IsCorrect(Core::StringView("zentrixes")), "added words, in any case and with an ending");
+	}
+
+	[test("the_user_s_words_replace_the_last_ones_and_are_suggested")]
+	public static void UserWords() {
+		Spell::Checker checker = CtEnglish();
+		Core::Array<Core::String> words;
+		words.Push(Core::String("Zentrix"));
+		checker.SetUserWords(words);
+		assert_true(checker.IsCorrect(Core::StringView("Zentrix")), "a user's word");
+		assert_true(checker.Suggest(Core::StringView("Zentirx"), 5)[0] == "Zentrix", "and a suggestion");
+		words.Clear();
+		words.Push(Core::String("Quorlax"));
+		checker.SetUserWords(words);
+		assert_true(!checker.IsCorrect(Core::StringView("Zentrix")) && checker.IsCorrect(Core::StringView("Quorlax")), "the new list replaces the old");
+		assert_se("Zentrix@4-11", CtFound(checker, "see Zentrix", Spell::TextKind::Prose).CStr(), "and findings follow");
+	}
+
+	[test("an_ignored_word_is_right_but_never_suggested_until_cleared")]
+	public static void Ignored() {
+		Spell::Checker checker = CtEnglish();
+		assert_se("Zentirx@0-7", CtFound(checker, "Zentirx", Spell::TextKind::Prose).CStr(), "wrong first");
+		checker.Ignore(Core::StringView("Zentirx"));
+		assert_true(checker.IsCorrect(Core::StringView("Zentirx")), "ignored");
+		assert_se("", CtFound(checker, "Zentirx", Spell::TextKind::Prose).CStr(), "no finding");
+		const Core::Array<Core::String> suggested = checker.Suggest(Core::StringView("Zentirw"), 20);
+		assert_true(!suggested.Contains(Core::String("Zentirx")), "not offered as a correction");
+		checker.ClearIgnored();
+		assert_se("Zentirx@0-7", CtFound(checker, "Zentirx", Spell::TextKind::Prose).CStr(), "wrong again");
+	}
+
+	[test("a_checker_without_dictionaries_knows_only_its_lists")]
+	public static void Bare() {
+		Spell::Checker checker;
+		assert_eq(0, checker.DictionaryCount(), "none loaded");
+		assert_true(!checker.IsCorrect(Core::StringView("the")), "no dictionary: nothing is known");
+		checker.AddWords(Core::StringView("the"));
+		assert_true(checker.IsCorrect(Core::StringView("the")), "but a list is");
+		assert_se("", CtFound(checker, "", Spell::TextKind::Prose).CStr(), "an empty text");
+	}
+}
