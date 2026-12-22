@@ -1,3 +1,13 @@
+# Spell: a Nuke package at the repository's root (a program names the repository's URL as its source), and a workspace of
+# its own so that `nuke test` works in a clone.
+[workspace]
+name = "Spell"
+toolchain = "dev"
+
+[package]
+version = "0.1.0"
+description = "Spelling for C4 programs: a Hunspell engine, prose and code word splitting, shipped English dictionaries and the user's own words"
+
 [project]
 name = "Spell"
 kind = "module"

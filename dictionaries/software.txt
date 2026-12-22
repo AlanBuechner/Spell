@@ -1,6 +1,6 @@
-# Software words the English dictionary lacks, right in every workspace (docs/38 "Dictionaries"). One a line; a word in
-# lower case is right in any case, one with capitals as written or in capitals; each also with an English ending
-# (configs, parsed, tokenizing). A project's own words go in its .ied/dictionary.txt.
+# Software words the English dictionaries lack (docs/spell.md "Dictionaries"). One a line; a word in lower case is
+# right in any case, one with capitals as written or in capitals; each also with an English ending (configs, parsed,
+# tokenizing).
 
 # --- keywords and built-in names of common languages ---
 abstract
