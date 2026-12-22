@@ -1,20 +1,12 @@
-// The user's own words, one file every ToolSuite app shares (docs/spell.md "User words"): <config folder of "Shared">/words.txt,
-// a word a line, '#' starts a comment (a line the user wrote by hand is kept as it is). A word added in one app is right in
-// the others as soon as they Reload. Every write replaces the whole file atomically after reading it again, so two apps
-// adding at once lose a word only in the moment between that read and the rename.
+// The user's own words (docs/spell.md "User words"): a file the caller names, a word a line, '#' starts a comment (a line
+// the user wrote by hand is kept as it is). Apps that share one file see each other's words as soon as they Reload. Every
+// write replaces the whole file atomically after reading it again, so two apps adding at once lose a word only in the
+// moment between that read and the rename.
 
 include "bedrock.ch"
-include "AppKit/Folders.ch"
 
 namespace Spell
 {
-	// The app name the shared folder is made with: ToolSuite/Shared next to ToolSuite/Notepad.
-	const char* c_SharedAppName = "Shared";
-	const char* c_UserWordsFile = "words.txt";
-
-	// <config folder of "Shared">/words.txt of `environment`; empty when it names no base folder.
-	FS::Path UserWordsPath(const AppKit::FolderEnvironment& environment);
-
 	class UserWords
 	{
 		// Reads the file at `path`; a file that is not there is no words yet. False with `error` when it cannot be read.

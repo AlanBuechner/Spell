@@ -1,5 +1,5 @@
-// Spell::UserWords (docs/spell.md "User words"): the file every app shares - where it is, a round trip, hand-written lines
-// kept, one app seeing another's words, and what is refused.
+// Spell::UserWords (docs/spell.md "User words"): a round trip, hand-written lines kept, one app seeing another's words,
+// and what is refused.
 
 include "Spell/UserWords.ch"
 include "Spell/Checker.ch"
@@ -40,19 +40,6 @@ static Core::String UwListed(const Spell::UserWords& words) { return Core::Join(
 [test("spell.userwords")]
 class SpellUserWordsTests
 {
-	[test("the_file_is_words_txt_in_the_shared_config_folder")]
-	public static void Path() {
-		AppKit::FolderEnvironment windows;
-		windows.m_Rules = AppKit::FolderRules::Windows;
-		windows.m_AppData = Core::String("C:\\Users\\Ann\\AppData\\Roaming");
-		assert_se("C:/Users/Ann/AppData/Roaming/ToolSuite/Shared/words.txt", Spell::UserWordsPath(windows).Normalized().CStr(), "Windows: the roaming folder");
-		AppKit::FolderEnvironment xdg;
-		xdg.m_Rules = AppKit::FolderRules::Xdg;
-		xdg.m_Home = Core::String("/home/ann");
-		assert_se("/home/ann/.config/toolsuite/shared/words.txt", Spell::UserWordsPath(xdg).Normalized().CStr(), "Linux: under ~/.config, lowercased");
-		assert_true(Spell::UserWordsPath(AppKit::FolderEnvironment()).IsEmpty(), "no base folder: no path");
-	}
-
 	[test("words_added_and_removed_come_back_from_the_file")]
 	public static void RoundTrip() {
 		const Core::String root = UwFolder();

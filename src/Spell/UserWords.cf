@@ -4,11 +4,6 @@ namespace Spell
 {
 	static const char* c_Utf8Bom = "\xEF\xBB\xBF";
 
-	FS::Path UserWordsPath(const AppKit::FolderEnvironment& environment) {
-		const FS::Path folder = AppKit::AppFolder(environment, AppKit::FolderKind::Config, Core::StringView(c_SharedAppName));
-		return folder.IsEmpty() ? FS::Path() : folder / c_UserWordsFile;
-	}
-
 	// The word a line lists: the line without its comment, trimmed; empty for a blank or comment line.
 	static Core::StringView ListedWord(Core::StringView line) {
 		const int64 comment = line.IndexOf('#', 0);

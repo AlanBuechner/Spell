@@ -1,9 +1,8 @@
 [project]
 name = "Spell"
 kind = "module"
-description = "Spelling for every ToolSuite app: IED's Hunspell engine, prose and code word splitting, shipped dictionaries, the user's own words in one shared file"
+description = "Spelling: a Hunspell engine, prose and code word splitting, shipped English dictionaries and the user's own words"
 group = "Common"
-depends = ["AppKit"]
 
 # The Hunspell dictionaries (en_US, en_GB, en_CA, en_AU with their licenses) and the software words beside every program
 # that uses Spell (Spell::DefaultDictionaryFolder is <bin>/dictionaries).
